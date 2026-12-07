@@ -108,8 +108,9 @@ enroll_warpgate_key() {
 }
 
 stage_ssh() {
-    local connection=$1 client client_port target port extra setup_source key public_key
+    local connection=$1 client client_port target port extra setup_source
     local bastion=46.62.209.94
+    local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
     read -r client client_port target port extra <<< "$connection"
     if [[ -n $connection ]]; then
         valid_ipv4 "$client" && [[ $port =~ ^[1-9][0-9]{0,4}$ ]] &&
@@ -131,11 +132,6 @@ stage_ssh() {
     [[ -z $setup_source ]] || valid_ipv4 "$setup_source" || fail 'Invalid setup IPv4 address.'
     [[ $setup_source != "$bastion" ]] || setup_source=
 
-    printf 'Warpgate Ed25519 public key: ' >&3
-    IFS= read -r public_key <&3 || fail 'Could not read Warpgate public key.'
-    [[ $public_key =~ ^ssh-ed25519[[:blank:]]+([A-Za-z0-9+/]+={0,2})([[:blank:]].*)?$ ]] ||
-        fail 'Expected an OpenSSH Ed25519 public key.'
-    key="ssh-ed25519 ${BASH_REMATCH[1]}"
     printf '%s\n' "$key" | ssh-keygen -lf /dev/stdin || fail 'Invalid Warpgate public key.'
     [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
 
