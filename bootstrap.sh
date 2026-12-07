@@ -185,12 +185,14 @@ print_resume() {
     mapfile -t pending < "$state_dir/pending"
 
     printf 'Warpgate key installed for ubuntu. UFW is active.\n\n'
-    printf 'Warpgate target: %s | SSH user: ubuntu | Port: %s\n' "$(hostnamectl --static)" "${pending[2]}"
+    highlight 36 '=== 4. Create the Warpgate SSH target ==='
+    printf '\n%s\n\n' 'https://access.testpress.in/@warpgate/admin#/config/targets/create/Ssh'
+    highlight 36 "Target name: $(hostnamectl --static) | SSH user: ubuntu | SSH port: ${pending[2]}"
     printf 'Ed25519 host fingerprint: '
     ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
 
     printf '\n%s\n' \
-        'Add an SSH target at https://access.testpress.in/@warpgate/admin using the server IP, Direct connection, and client-ed25519.' \
+        'Use the server IP, Direct connection, and client-ed25519.' \
         'If you lack access, share the target details and IP with an admin or target-adder.' \
         'An admin checks the host fingerprint, clicks Trust if it matches, and grants access.' \
         ''
@@ -202,7 +204,7 @@ print_resume() {
     } >&3
     IFS= read -r <&3 || fail 'Setup is saved. Rerun bootstrap to resume the Warpgate handoff.'
     printf '\n'
-    highlight 33 '=== NEXT: Finalize through Warpgate ==='
+    highlight 33 '=== 5. Finalize through Warpgate ==='
     printf '%s\n' \
         'Keep this session open. In a new Warpgate session as ubuntu, run the command below.' \
         'It requires noninteractive sudo. Never enter the vault password in a recorded session.' \
