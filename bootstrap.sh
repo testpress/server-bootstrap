@@ -268,7 +268,8 @@ finalize_ssh() {
             fail 'Wait for the previous SSH rollback to finish before retrying.'
         fi
         open_terminal
-        printf 'Press Enter to remove the temporary SSH rule for %s (TCP port %s), or Ctrl+C to cancel: ' "$setup_source" "$port" >&3
+        printf 'Setup temporarily allowed direct SSH from your setup IP %s (TCP port %s).\n' "$setup_source" "$port" >&3
+        printf 'Press Enter to remove that rule, or Ctrl+C to cancel: ' >&3
         if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
             fail 'Temporary SSH rule was not removed.'
         fi
@@ -285,6 +286,9 @@ finalize_ssh() {
     mv -- "$state_dir/pending" "$state_dir/completed"
     record_step ssh-finalized
     printf 'SSH firewall finalization complete.\n'
+    printf '\n'
+    highlight 36 '=== Final firewall rules ==='
+    LC_ALL=C ufw status numbered
 }
 
 run_with_sudo() {
