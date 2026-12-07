@@ -16,7 +16,7 @@ If sudo disallows preserving `SSH_CONNECTION`, replace the part after the pipe w
 
 - Prompts for the hostname and skips the change if it already matches.
 - Creates the `ubuntu` user if needed and adds it to the `sudo` group.
-- Sets the `ubuntu` password with hidden input. Copy the project password from [Testpress Vault](https://vault.testpress.in). For a new project, generate a 24-character password in Vault and save it to the new project entry first.
+- Sets the `ubuntu` password with hidden input. Copy the project password from [Testpress Vault](https://vault.testpress.in). For a new project, generate a 16-character password in Vault and save it to the new project entry first.
 - Adds the built-in Testpress Warpgate public key for `ubuntu`.
 - Enables UFW with inbound traffic denied by default and SSH allowed from the Warpgate source `46.62.209.94` and, if needed, your temporary setup address. Prints the target host key and resume command.
 - Leaves application ports closed. Open them as needed during project deployment.
