@@ -32,6 +32,7 @@ setup_hostname() {
     local current requested
 
     current=$(hostnamectl --static)
+    printf '\n=== 1. Hostname ===\n\n' >&3
     printf 'Hostname [%s]: ' "$current" >&3
     IFS= read -r requested <&3 || fail 'Could not read hostname.'
     requested=${requested:-$current}
@@ -52,15 +53,17 @@ setup_hostname() {
 setup_ubuntu_user() {
     local password confirmation
 
+    printf '\n=== 2. Ubuntu account ===\n\n' >&3
     printf '%s\n' \
-        'Get the project password from https://vault.testpress.in.' \
-        'For a new project, create a vault entry and use the Vault password generator.' \
-        'Set the length to 16 characters, save the generated password, then paste it here.' >&3
+        'Testpress Vault: https://vault.testpress.in' \
+        '  Existing project: Copy the saved project password.' \
+        '  New project: Create an entry and generate a 16-character password in Vault.' \
+        '               Save the entry, then paste the password below.' >&3
     if getent passwd ubuntu >/dev/null; then
         printf 'The ubuntu account already exists. This will set its password and ensure sudo access.\n' >&3
     fi
 
-    printf 'Password for ubuntu (hidden): ' >&3
+    printf '\nPassword for ubuntu (hidden): ' >&3
     IFS= read -rs password <&3 || fail 'Could not read password.'
     printf '\nConfirm password (hidden): ' >&3
     IFS= read -rs confirmation <&3 || fail 'Could not read password confirmation.'
@@ -112,6 +115,7 @@ stage_ssh() {
     local connection=$1 client client_port target port extra setup_source
     local bastion=46.62.209.94
     local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
+    printf '\n=== 3. Warpgate and firewall ===\n\n' >&3
     read -r client client_port target port extra <<< "$connection"
     if [[ -n $connection ]]; then
         valid_ipv4 "$client" && [[ $port =~ ^[1-9][0-9]{0,4}$ ]] &&
