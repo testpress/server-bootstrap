@@ -235,13 +235,11 @@ print_warpgate_setup() {
     printf '\n'
     kv_line 'Target name' "$(hostnamectl --static)"
     kv_line 'SSH user' ubuntu
-    kv_line 'SSH port' "${pending[2]}"
     if valid_ipv4 "$target_ip"; then
         kv_line 'Target IPv4' "$target_ip"
     else
         kv_line 'Target IPv4' 'Enter the address reachable from the bastion'
     fi
-    kv_line 'Connection' 'Direct connection'
     kv_line 'Authentication' 'Warpgate’s own private keys'
     kv_line 'Key' client-ed25519
 
