@@ -240,6 +240,10 @@ finalize_ssh() {
 }
 
 main() {
+    if (( EUID != 0 )) && [[ ${1:---setup} == --setup ]]; then
+        [[ -f $0 ]] || fail 'Download the script before running setup as a non-root user.'
+        exec sudo bash -- "$0" --setup "${2-${SSH_CONNECTION:-}}"
+    fi
     if (( EUID != 0 )) && [[ ${1:-} == --finalize-ssh ]]; then
         [[ -n ${SSH_CONNECTION:-} ]] || fail 'Run this from a fresh Warpgate SSH session.'
         [[ -f $0 ]] || fail 'Download the script before running --finalize-ssh.'
