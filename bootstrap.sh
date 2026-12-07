@@ -242,10 +242,7 @@ finalize_ssh() {
     read -r client client_port target target_port <<< "$connection"
     [[ $client == "$bastion" && $target_port == "$port" && ${SUDO_USER:-} == ubuntu ]] ||
         fail 'Resume as ubuntu in a fresh Warpgate session from the configured source and port.'
-    open_terminal
-    printf 'Confirm you authenticated through Warpgate (type yes): ' >&3
-    IFS= read -r answer <&3 || fail 'Could not read confirmation.'
-    [[ $answer == yes ]] || fail 'Warpgate login was not confirmed.'
+    printf 'Verified SSH source: %s (target port %s).\n' "$client" "$port"
 
     if [[ -n $setup_source ]]; then
         ufw_bin=$(command -v ufw)
@@ -253,11 +250,16 @@ finalize_ssh() {
         if systemctl is-active --quiet "$timer.timer" "$timer.service"; then
             fail 'Wait for the previous SSH rollback to finish before retrying.'
         fi
+        open_terminal
+        printf 'Press Enter to remove the temporary SSH rule for %s (TCP port %s), or Ctrl+C to cancel: ' "$setup_source" "$port" >&3
+        if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
+            fail 'Temporary SSH rule was not removed.'
+        fi
         systemd-run --quiet --unit="$timer" --on-active=120s -- "$ufw_bin" \
             allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
         ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
-        printf 'Open another Warpgate session now. If it works, type yes here within 90 seconds: ' >&3
-        if ! IFS= read -r -t 90 answer <&3 || [[ $answer != yes ]]; then
+        printf 'Open another Warpgate session now. If it works, press Enter here within 90 seconds: ' >&3
+        if ! IFS= read -r -t 90 answer <&3 || [[ -n $answer ]]; then
             fail 'Change not confirmed. The scheduled rollback will restore temporary SSH access.'
         fi
         systemctl stop "$timer.timer"
