@@ -108,7 +108,8 @@ enroll_warpgate_key() {
 }
 
 stage_ssh() {
-    local connection=$1 client client_port target port extra bastion setup_source key public_key
+    local connection=$1 client client_port target port extra setup_source key public_key
+    local bastion=46.62.209.94
     read -r client client_port target port extra <<< "$connection"
     if [[ -n $connection ]]; then
         valid_ipv4 "$client" && [[ $port =~ ^[1-9][0-9]{0,4}$ ]] &&
@@ -121,9 +122,7 @@ stage_ssh() {
         [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'Invalid SSH port.'
     fi
 
-    printf 'Verified Warpgate source IPv4 address seen by the target: ' >&3
-    IFS= read -r bastion <&3 || fail 'Could not read Warpgate source.'
-    valid_ipv4 "$bastion" || fail 'Enter one IPv4 address.'
+    printf 'Using Warpgate source IPv4 address %s.\n' "$bastion"
     setup_source=$client
     if [[ -z $connection ]]; then
         printf 'Temporary setup IPv4 address (Enter for none): ' >&3
