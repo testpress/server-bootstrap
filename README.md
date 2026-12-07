@@ -4,7 +4,9 @@ Interactive setup for newly provisioned Ubuntu servers.
 
 ## Run
 
-On a fresh Ubuntu server, use the provisioning console or an unrecorded SSH session:
+Use a fresh Ubuntu server with no existing UFW policy. If UFW is already installed, it must have `IPV6=yes` in `/etc/default/ufw`. Start from the provisioning console or an unrecorded IPv4 SSH session.
+
+**Warpgate may record the sudo password during finalization, even when input is hidden.**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | bash
@@ -23,3 +25,7 @@ Run the command as your SSH user. The script detects the connection before reque
 - Backs up UFW configuration and rules under `/var/lib/server-bootstrap/` before staging the firewall or removing temporary SSH access.
 - Records completed steps in the root-only `/var/lib/server-bootstrap/steps.log`. Use `sudo bash bootstrap.sh --status` with a local copy to view progress.
 - After an admin verifies the target and grants access, log in through Warpgate as `ubuntu` and run the printed finalize command. Sudo may prompt for a password, which Warpgate may record. Press Enter to back up UFW and remove the temporary SSH rule. The script prints the final rules immediately. Keep the original admin session open until you finish.
+
+Docker-published ports can bypass UFW’s normal inbound rules. Review Docker’s port bindings and firewall policy before publishing a port.
+
+If SSH access is lost, use the provisioning console. UFW backups are in `/var/lib/server-bootstrap/ufw-*`. Current versions finalize without a rollback timer, but wait if an older run still has one pending.

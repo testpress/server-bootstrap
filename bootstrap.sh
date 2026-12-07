@@ -119,13 +119,18 @@ valid_ipv4() {
 }
 
 enroll_warpgate_key() {
-    local source=$1 key=$2
+    local source=$1 key=$2 entry name password uid gid gecos home shell
+
+    entry=$(getent passwd ubuntu) || fail 'Could not look up the ubuntu account.'
+    IFS=: read -r name password uid gid gecos home shell <<< "$entry"
+    [[ $name == ubuntu && $home == /* && $home != / && $home != /root && -d $home ]] ||
+        fail 'The ubuntu account does not have a valid home directory.'
 
     runuser -u ubuntu -- bash -eu -c '
         umask 077
-        mkdir -p "$HOME/.ssh"
-        chmod 700 "$HOME/.ssh"
-        keys="$HOME/.ssh/authorized_keys"
+        mkdir -p "$3/.ssh"
+        chmod 700 "$3/.ssh"
+        keys="$3/.ssh/authorized_keys"
         touch "$keys"
         chmod 600 "$keys"
         line="from=\"$1\" $2 warpgate"
@@ -137,7 +142,7 @@ enroll_warpgate_key() {
             exit 1
         fi
         printf "\n%s\n" "$line" >> "$keys"
-    ' bash "$source" "$key"
+    ' bash "$source" "$key" "$home"
 }
 
 apply_ufw() {
@@ -160,29 +165,36 @@ backup_ufw() {
     printf 'UFW backup: %s\n' "$backup_dir"
 }
 
-stage_ssh() {
-    local connection=$1 client client_port target port extra setup_source
-    local bastion=46.62.209.94
-    local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
-    header '[3/5] Warpgate and firewall' >&3
-    read -r client client_port target port extra <<< "$connection"
+valid_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
+}
+
+read_setup_connection() {
+    local connection=$1 client client_port target port extra
+    local -n settings=$2
+    IFS=$' \t' read -r client client_port target port extra <<< "$connection"
     if [[ -n $connection ]]; then
-        valid_ipv4 "$client" && [[ $port =~ ^[1-9][0-9]{0,4}$ ]] &&
-            (( port <= 65535 )) && [[ -z $extra ]] ||
+        [[ $connection != *$'\n'* && -z $extra ]] &&
+            valid_ipv4 "$client" && valid_port "$client_port" &&
+            valid_ipv4 "$target" && valid_port "$port" ||
             fail 'Expected an IPv4 SSH session. Use the provisioning console otherwise.'
     else
         printf 'Target SSH port [22]: ' >&3
         IFS= read -r port <&3 || fail 'Could not read SSH port.'
         port=${port:-22}
-        [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'Invalid SSH port.'
-    fi
-
-    setup_source=$client
-    if [[ -z $connection ]]; then
+        valid_port "$port" || fail 'Invalid SSH port.'
         printf 'Temporary setup IPv4 address (Enter for none): ' >&3
-        IFS= read -r setup_source <&3 || fail 'Could not read setup source.'
+        IFS= read -r client <&3 || fail 'Could not read setup source.'
+        [[ -z $client ]] || valid_ipv4 "$client" || fail 'Invalid setup IPv4 address.'
     fi
-    [[ -z $setup_source ]] || valid_ipv4 "$setup_source" || fail 'Invalid setup IPv4 address.'
+    settings=("$client" "$target" "$port")
+}
+
+stage_ssh() {
+    local setup_source=$1 target=$2 port=$3
+    local bastion=46.62.209.94
+    local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
+    header '[3/5] Warpgate and firewall' >&3
     [[ $setup_source != "$bastion" ]] || setup_source=
 
     printf '%s\n' "$key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
@@ -287,8 +299,9 @@ finalize_ssh() {
     printf 'Verified SSH source: %s (target port %s).\n' "$client" "$port"
     printf 'Keep your original admin session open.\n\n'
     if [[ -n $setup_source ]]; then
+        # Older releases scheduled this rollback. Do not race a pending rule restore.
         if systemctl is-active --quiet server-bootstrap-ssh-rollback.timer server-bootstrap-ssh-rollback.service; then
-            fail 'Wait for the previous SSH rollback to finish before retrying.'
+            fail 'Wait for the SSH rollback from the older bootstrap run to finish before retrying.'
         fi
         printf 'Setup temporarily allowed direct SSH from your setup IP %s (TCP port %s).\n' "$setup_source" "$port" >&3
         warn 'Press Enter to remove the temporary SSH rule.' >&3
@@ -315,13 +328,14 @@ run_with_sudo() {
         printf 'TERM=%q\nNO_COLOR=%q\n' "${TERM:-}" "${NO_COLOR:-}"
         declare -p state_dir setup_steps
         declare -f fail open_terminal paint bold info success warn header kv_line record_step show_progress setup_hostname \
-            setup_ubuntu_user valid_ipv4 enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
+            setup_ubuntu_user valid_ipv4 valid_port read_setup_connection enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
             finalize_ssh run_with_sudo main
         printf '%s\n' 'main "$@"'
     } | sudo "$@"
 }
 
 main() {
+    local -a setup_connection
     if (( EUID != 0 )) && [[ ${1:---setup} == --setup ]]; then
         run_with_sudo bash -s -- --setup "${2-${SSH_CONNECTION:-}}"
         return
@@ -356,12 +370,13 @@ main() {
             [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
             open_terminal
             if [[ ! -f $state_dir/pending ]]; then
+                read_setup_connection "${2-${SSH_CONNECTION:-}}" setup_connection
                 : > "$state_dir/steps.log"
                 setup_hostname
                 record_step "${setup_steps[0]}"
                 setup_ubuntu_user
                 record_step "${setup_steps[1]}"
-                stage_ssh "${2-${SSH_CONNECTION:-}}"
+                stage_ssh "${setup_connection[@]}"
             fi
             print_warpgate_setup
             ;;
