@@ -154,6 +154,7 @@ stage_ssh() {
     fi
 
     enroll_warpgate_key "$bastion" "$key"
+    printf 'Warpgate key installed in ubuntu’s ~/.ssh/authorized_keys.\n'
     record_step "${setup_steps[2]}"
     ufw default deny incoming
     ufw default allow outgoing
@@ -176,23 +177,15 @@ print_resume() {
     printf '  Target port: %s\n  Username: ubuntu\n' "${pending[2]}"
     printf '  Target public host key:\n'
     cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub
-    printf '  Target host key fingerprint:\n'
-    ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub
+    printf '  Ed25519 host fingerprint: '
+    ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
 
     printf '\n%s\n' \
-        '1. If you have the target-adder role, open https://access.testpress.in/@warpgate/admin.' \
-        '   Go to Config > Targets > Add target > SSH and enter the target details above.' \
-        '   Choose Direct connection, Warpgate’s own private keys, and client-ed25519.' \
-        '   Select Update configuration and leave roles unset.' \
-        '   Without target-creation access, send the target name, reachable IPv4 address,' \
-        '   SSH port, username, and public host key to your Warpgate admin or target-adder.' \
-        '   Ask them to create the target. Share only the target details, never passwords or private keys.' \
-        '2. Share the public host key or fingerprint above with a Warpgate admin.' \
-        '   In the target configuration, click Check host key and compare the displayed' \
-        '   key or fingerprint with the verified target value. Click Trust only if it' \
-        '   matches, then grant the appropriate role. No key needs to be pasted into the portal.' \
-        '3. Keep your setup session open. Open a fresh Warpgate SSH session as ubuntu,' \
-        '   then run this command on the target:'
+        '1. In https://access.testpress.in/@warpgate/admin, go to Config > Targets > Add target > SSH.' \
+        '   Use the details above, Direct connection, and Warpgate’s own key (client-ed25519).' \
+        '   Save with roles unset. If you lack access, send the details above and target IP to an admin or target-adder.' \
+        '2. An admin selects Check host key, compares the fingerprint above, and clicks Trust if it matches. Then they grant access.' \
+        '3. Keep this session open. Log in through Warpgate as ubuntu and run this on the target:'
     printf '\n'
     printf 'curl -fsSL %s | bash -s -- --finalize-ssh\n' "$installer"
     printf '\nIf noninteractive sudo is unavailable, stop and arrange an approved admin path.\n'
