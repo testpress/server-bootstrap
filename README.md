@@ -7,8 +7,10 @@ Interactive setup for newly provisioned Ubuntu servers.
 On a fresh Ubuntu server, use the provisioning console or an unrecorded SSH session:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | sudo bash -s -- --setup "${SSH_CONNECTION:-}"
+curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | sudo --preserve-env=SSH_CONNECTION bash
 ```
+
+If sudo disallows preserving `SSH_CONNECTION`, replace the part after the pipe with `sudo bash -s -- --setup "${SSH_CONNECTION:-}"`.
 
 ## What it does
 

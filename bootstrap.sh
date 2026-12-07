@@ -257,7 +257,7 @@ main() {
     exec 4>"$state_dir/lock"
     flock -n 4 || fail 'Another bootstrap is running.'
 
-    case ${1:-} in
+    case ${1:---setup} in
         --status) show_progress ;;
         --finalize-ssh) finalize_ssh "${2:-}" ;;
         --setup)
@@ -265,12 +265,12 @@ main() {
             if [[ ! -f $state_dir/pending ]]; then
                 open_terminal
                 : > "$state_dir/steps.log"
-                stage_ssh "${2:-}"
+                stage_ssh "${2-${SSH_CONNECTION:-}}"
             fi
             show_progress
             print_resume
             ;;
-        *) fail 'Use --status, or use --setup or --finalize-ssh with the current SSH_CONNECTION.' ;;
+        *) fail 'Run without arguments for setup, or use --status or --finalize-ssh.' ;;
     esac
 }
 
