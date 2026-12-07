@@ -261,14 +261,16 @@ print_warpgate_setup() {
     header 'NEXT: Run finalization from Warpgate'
     printf '%s\n' \
         'Keep this admin session open. Once the target is trusted and access is granted,' \
-        'log in through Warpgate as ubuntu and run this on the target:' ''
+        'log in from your workstation (replace <your-email> and adjust the target name if needed):' ''
+    paint '1;32' "  ssh -p 2222 \"<your-email>:$(hostnamectl --static)@access.testpress.in\""
+    printf '\n\nThen run this on the target:\n\n'
     paint '1;32' '  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | bash -s -- --finalize-ssh'
     printf '\n\nSetup is saved. The temporary SSH rule remains in place until you approve removal.\n'
 }
 
 finalize_ssh() {
     local connection=$1 client client_port target target_port
-    local setup_source port answer ufw_bin timer step
+    local setup_source port answer step
     local -a pending
     for step in "${setup_steps[@]}"; do
         if [[ ! -f $state_dir/steps.log ]] || ! grep -Fxq -- "$step" "$state_dir/steps.log"; then
@@ -287,9 +289,7 @@ finalize_ssh() {
     printf 'Verified SSH source: %s (target port %s).\n' "$client" "$port"
     printf 'Keep your original admin session open.\n\n'
     if [[ -n $setup_source ]]; then
-        ufw_bin=$(command -v ufw)
-        timer=server-bootstrap-ssh-rollback
-        if systemctl is-active --quiet "$timer.timer" "$timer.service"; then
+        if systemctl is-active --quiet server-bootstrap-ssh-rollback.timer server-bootstrap-ssh-rollback.service; then
             fail 'Wait for the previous SSH rollback to finish before retrying.'
         fi
         printf 'Setup temporarily allowed direct SSH from your setup IP %s (TCP port %s).\n' "$setup_source" "$port" >&3
@@ -299,28 +299,9 @@ finalize_ssh() {
             fail 'Temporary SSH rule was not removed.'
         fi
         backup_ufw before-finalize
-        systemd-run --quiet --unit="$timer" --on-active=120s -- "$ufw_bin" \
-            allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
         ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
     else
         printf 'No temporary SSH rule to remove.\n' >&3
-    fi
-    {
-        printf '\nFrom a new terminal on your workstation, replace <your-email> with your Warpgate email and run:\n'
-        paint '1;32' "  ssh -p 2222 \"<your-email>:$(hostnamectl --static)@access.testpress.in\""
-        printf '\nIf you used a different target name in Warpgate, substitute it here.\n\n'
-    } >&3
-    if [[ -n $setup_source ]]; then
-        printf 'If login works, press Enter here within 90 seconds: ' >&3
-        if ! IFS= read -r -t 90 answer <&3 || [[ -n $answer ]]; then
-            fail 'Change not confirmed. The scheduled rollback will restore temporary SSH access.'
-        fi
-        systemctl stop "$timer.timer"
-    else
-        printf 'If login works, press Enter here to finish: ' >&3
-        if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
-            fail 'Warpgate login was not confirmed.'
-        fi
     fi
     mv -- "$state_dir/pending" "$state_dir/completed"
     record_step ssh-finalized
