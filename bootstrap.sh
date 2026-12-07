@@ -54,7 +54,8 @@ setup_ubuntu_user() {
 
     printf '%s\n' \
         'Get the project password from https://vault.testpress.in.' \
-        'For a new project, create a vault entry, generate and save a password, then paste it here.' >&3
+        'For a new project, create a vault entry and use the Vault password generator.' \
+        'Set the length to 24 characters, save the generated password, then paste it here.' >&3
     if getent passwd ubuntu >/dev/null; then
         printf 'The ubuntu account already exists. This will set its password and ensure sudo access.\n' >&3
     fi
