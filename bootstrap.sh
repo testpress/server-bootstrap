@@ -6,7 +6,7 @@ state_dir=/var/lib/server-bootstrap
 setup_steps=(hostname-configured ubuntu-sudo-and-password-configured warpgate-key-enrolled ufw-staged)
 
 fail() {
-    printf 'Error: %s\n' "$*" >&2
+    { paint '1;31' 'Error:'; printf ' %s\n' "$*"; } >&2
     exit 1
 }
 
@@ -14,12 +14,33 @@ open_terminal() {
     { exec 3<>/dev/tty; } 2>/dev/null || fail 'Run this script from an interactive terminal.'
 }
 
-highlight() {
+paint() {
+    # Test the destination after redirection, including prompts written with >&3.
     if [[ -t 1 && -n ${TERM:-} && $TERM != dumb && -z ${NO_COLOR:-} ]]; then
-        printf '\033[1;%sm%s\033[0m\n' "$1" "$2"
+        printf '\033[%sm%s\033[0m' "$1" "$2"
     else
-        printf '%s\n' "$2"
+        printf '%s' "$2"
     fi
+}
+
+bold() { paint 1 "$1"; }
+info() { paint 2 "$1"; printf '\n'; }
+success() { paint '1;32' '✔'; printf ' %s\n' "$1"; }
+warn() { paint '1;33' "$1"; printf '\n'; }
+
+header() {
+    printf '\n'
+    paint '1;36' "━━━ $1 ━━━"
+    printf '\n\n'
+}
+
+kv_line() {
+    local label
+    printf -v label '%-17s' "$1:"
+    printf '   '
+    paint 2 "$label"
+    bold "$2"
+    printf '\n'
 }
 
 record_step() {
@@ -39,7 +60,7 @@ setup_hostname() {
     local current requested
 
     current=$(hostnamectl --static)
-    { printf '\n'; highlight 36 '=== 1. Hostname ==='; printf '\n'; } >&3
+    header '[1/5] Hostname' >&3
     printf 'Hostname [%s]: ' "$current" >&3
     IFS= read -r requested <&3 || fail 'Could not read hostname.'
     requested=${requested:-$current}
@@ -54,13 +75,13 @@ setup_hostname() {
     fi
 
     hostnamectl set-hostname "$requested"
-    printf 'Hostname set to %s.\n' "$requested"
+    success "Hostname set to $requested."
 }
 
 setup_ubuntu_user() {
     local password confirmation
 
-    { printf '\n'; highlight 36 '=== 2. Ubuntu account ==='; printf '\n'; } >&3
+    header '[2/5] Ubuntu account' >&3
     printf '%s\n' \
         'Testpress Vault: https://vault.testpress.in' \
         '  Existing project: Copy the saved project password.' \
@@ -86,7 +107,7 @@ setup_ubuntu_user() {
     printf 'ubuntu:%s\n' "$password" | chpasswd
     unset password confirmation
     usermod --append --groups sudo ubuntu
-    printf 'The ubuntu account is configured with sudo access.\n'
+    success 'The ubuntu account is configured with sudo access.'
 }
 
 valid_ipv4() {
@@ -143,7 +164,7 @@ stage_ssh() {
     local connection=$1 client client_port target port extra setup_source
     local bastion=46.62.209.94
     local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
-    { printf '\n'; highlight 36 '=== 3. Warpgate and firewall ==='; printf '\n'; } >&3
+    header '[3/5] Warpgate and firewall' >&3
     read -r client client_port target port extra <<< "$connection"
     if [[ -n $connection ]]; then
         valid_ipv4 "$client" && [[ $port =~ ^[1-9][0-9]{0,4}$ ]] &&
@@ -195,7 +216,7 @@ stage_ssh() {
 
 print_warpgate_setup() {
     local -a pending
-    local target_ip route
+    local target_ip route host_key bits fingerprint comment
     mapfile -t pending < "$state_dir/pending"
     target_ip=${pending[3]:-}
     if ! valid_ipv4 "$target_ip"; then
@@ -203,26 +224,40 @@ print_warpgate_setup() {
         target_ip=$(awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}' <<< "$route")
     fi
 
-    printf 'Warpgate key installed for ubuntu. UFW is active.\n\n'
-    highlight 36 '=== 4. Create the Warpgate SSH target ==='
-    printf '\n%s\n\n' '1. Go to https://access.testpress.in/@warpgate/admin#/config/targets/create/Ssh'
-    printf '%s\n' '2. Enter the target details. Choose Direct connection and Warpgate’s own key (client-ed25519).'
-    highlight 36 "Target name: $(hostnamectl --static) | SSH user: ubuntu | SSH port: ${pending[2]}"
-    if valid_ipv4 "$target_ip"; then
-        highlight 36 "Target IPv4: $target_ip"
-    else
-        printf 'Target IPv4: could not detect automatically.\n'
-    fi
-    printf '\n%s\n' '3. Click Check host key. Click Trust only if the fingerprint matches.'
-    printf '   Expected Ed25519 fingerprint: '
-    ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
+    success 'Warpgate key installed for ubuntu. UFW is active.'
+    header '[4/5] Create the Warpgate SSH target'
+    bold '1. Open Warpgate Admin'
+    printf '\n   '
+    paint 36 'https://access.testpress.in/@warpgate/admin#/config/targets/create/Ssh'
+    printf '\n\n'
 
-    printf '\n%s\n' \
-        '4. Click Update configuration to save. Have an admin grant the appropriate access role.' \
-        '' \
-        'If Check host key is unavailable, save with roles unset first, then reopen the target.' \
-        'If you lack access, share the target details with an admin or target-adder.' \
-        ''
+    bold '2. Enter the target details'
+    printf '\n'
+    kv_line 'Target name' "$(hostnamectl --static)"
+    kv_line 'SSH user' ubuntu
+    kv_line 'SSH port' "${pending[2]}"
+    if valid_ipv4 "$target_ip"; then
+        kv_line 'Target IPv4' "$target_ip"
+    else
+        kv_line 'Target IPv4' 'Enter the address reachable from the bastion'
+    fi
+    kv_line 'Connection' 'Direct connection'
+    kv_line 'Authentication' 'Warpgate’s own private keys'
+    kv_line 'Key' client-ed25519
+
+    host_key=$(ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub) ||
+        fail 'Could not read the target host key fingerprint.'
+    read -r bits fingerprint comment <<< "$host_key"
+    printf '\n'
+    bold '3. Check host key'
+    printf '\n   Click Trust only if this Ed25519 fingerprint matches:\n   '
+    paint '1;33' "$fingerprint"
+    printf '\n\n'
+
+    bold '4. Save and grant access'
+    printf '\n   Click Update configuration. Have an admin grant the appropriate access role.\n\n'
+    info 'If Check host key is unavailable, save with roles unset, then reopen the target.'
+    info 'If you lack access, share these details with an admin or target-adder.'
 }
 
 finalize_ssh() {
@@ -238,7 +273,7 @@ finalize_ssh() {
     setup_source=${pending[1]}
     port=${pending[2]}
 
-    highlight 33 '=== 5. Finalize SSH access ==='
+    header '[5/5] Finalize SSH access'
     printf 'Keep this admin session open.\n\n'
     if [[ -n $setup_source ]]; then
         ufw_bin=$(command -v ufw)
@@ -247,7 +282,7 @@ finalize_ssh() {
             fail 'Wait for the previous SSH rollback to finish before retrying.'
         fi
         printf 'Setup temporarily allowed direct SSH from your setup IP %s (TCP port %s).\n' "$setup_source" "$port" >&3
-        highlight 33 'When the Warpgate target is trusted and access is granted, press Enter to remove that rule.' >&3
+        warn 'When the Warpgate target is trusted and access is granted, press Enter to remove that rule.' >&3
         printf 'Press Ctrl+C to leave access as it is.\n> ' >&3
         if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
             fail 'Temporary SSH rule was not removed.'
@@ -270,9 +305,8 @@ finalize_ssh() {
     fi
     mv -- "$state_dir/pending" "$state_dir/completed"
     record_step ssh-finalized
-    printf 'SSH firewall finalization complete.\n'
-    printf '\n'
-    highlight 36 '=== Final firewall rules ==='
+    success 'SSH firewall finalization complete.'
+    header 'Final firewall rules'
     LC_ALL=C ufw status numbered
 }
 
@@ -280,8 +314,9 @@ run_with_sudo() {
     # Send the loaded script to the privileged Bash process, with prompts on /dev/tty.
     {
         printf '%s\n' 'set +x' 'set -euo pipefail'
+        printf 'TERM=%q\nNO_COLOR=%q\n' "${TERM:-}" "${NO_COLOR:-}"
         declare -p state_dir setup_steps
-        declare -f fail open_terminal highlight record_step show_progress setup_hostname \
+        declare -f fail open_terminal paint bold info success warn header kv_line record_step show_progress setup_hostname \
             setup_ubuntu_user valid_ipv4 enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
             finalize_ssh run_with_sudo main
         printf '%s\n' 'main "$@"'
