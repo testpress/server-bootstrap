@@ -176,23 +176,34 @@ stage_ssh() {
         apply_ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
     fi
     apply_ufw --force enable
-    printf '%s\n' "$bastion" "$setup_source" "$port" > "$state_dir/pending"
+    printf '%s\n' "$bastion" "$setup_source" "$port" "$target" > "$state_dir/pending"
     record_step "${setup_steps[3]}"
 }
 
 print_resume() {
     local -a pending
+    local target_ip route
     mapfile -t pending < "$state_dir/pending"
+    target_ip=${pending[3]:-}
+    if ! valid_ipv4 "$target_ip"; then
+        route=$(ip -4 route get "${pending[0]}" 2>/dev/null) || route=
+        target_ip=$(awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}' <<< "$route")
+    fi
 
     printf 'Warpgate key installed for ubuntu. UFW is active.\n\n'
     highlight 36 '=== 4. Create the Warpgate SSH target ==='
     printf '\n%s\n\n' 'https://access.testpress.in/@warpgate/admin#/config/targets/create/Ssh'
     highlight 36 "Target name: $(hostnamectl --static) | SSH user: ubuntu | SSH port: ${pending[2]}"
+    if valid_ipv4 "$target_ip"; then
+        highlight 36 "Target IPv4: $target_ip"
+    else
+        printf 'Target IPv4: could not detect automatically.\n'
+    fi
     printf 'Ed25519 host fingerprint: '
     ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
 
     printf '\n%s\n' \
-        'Use the server IP, Direct connection, and client-ed25519.' \
+        'Use the server IPv4 address reachable from the bastion, Direct connection, and client-ed25519.' \
         'If you lack access, share the target details and IP with an admin or target-adder.' \
         'An admin checks the host fingerprint, clicks Trust if it matches, and grants access.' \
         ''
