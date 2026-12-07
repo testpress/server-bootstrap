@@ -7,9 +7,7 @@ Interactive setup for newly provisioned Ubuntu servers.
 On a fresh Ubuntu server, use the provisioning console or an unrecorded SSH session:
 
 ```bash
-(bootstrap_file=$(mktemp) || exit; trap 'rm -f -- "$bootstrap_file"' EXIT
- curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh -o "$bootstrap_file" &&
- bash "$bootstrap_file")
+curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | bash
 ```
 
 Run the command as your SSH user. The script detects the connection before requesting sudo if needed.

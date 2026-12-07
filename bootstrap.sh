@@ -189,9 +189,7 @@ print_resume() {
         '3. Keep your setup session open. Open a fresh Warpgate SSH session as ubuntu,' \
         '   then run this command on the target:'
     printf '\n'
-    printf '%s\n' '(bootstrap_file=$(mktemp) || exit; trap '\''rm -f -- "$bootstrap_file"'\'' EXIT'
-    printf ' curl -fsSL %s -o "$bootstrap_file" &&\n' "$installer"
-    printf '%s\n' ' bash "$bootstrap_file" --finalize-ssh)'
+    printf 'curl -fsSL %s | bash -s -- --finalize-ssh\n' "$installer"
     printf '\nIf noninteractive sudo is unavailable, stop and arrange an approved admin path.\n'
     printf 'Do not enter the vault password in a recorded session.\n'
 }
@@ -239,15 +237,27 @@ finalize_ssh() {
     printf 'SSH firewall finalization complete.\n'
 }
 
+run_with_sudo() {
+    # Send the loaded script to the privileged Bash process, with prompts on /dev/tty.
+    {
+        printf '%s\n' 'set +x' 'set -euo pipefail'
+        declare -p state_dir installer setup_steps
+        declare -f fail open_terminal record_step show_progress setup_hostname \
+            setup_ubuntu_user valid_ipv4 enroll_warpgate_key stage_ssh print_resume \
+            finalize_ssh run_with_sudo main
+        printf '%s\n' 'main "$@"'
+    } | sudo "$@"
+}
+
 main() {
     if (( EUID != 0 )) && [[ ${1:---setup} == --setup ]]; then
-        [[ -f $0 ]] || fail 'Download the script before running setup as a non-root user.'
-        exec sudo bash -- "$0" --setup "${2-${SSH_CONNECTION:-}}"
+        run_with_sudo bash -s -- --setup "${2-${SSH_CONNECTION:-}}"
+        return
     fi
     if (( EUID != 0 )) && [[ ${1:-} == --finalize-ssh ]]; then
         [[ -n ${SSH_CONNECTION:-} ]] || fail 'Run this from a fresh Warpgate SSH session.'
-        [[ -f $0 ]] || fail 'Download the script before running --finalize-ssh.'
-        exec sudo -n bash -- "$0" --finalize-ssh "$SSH_CONNECTION"
+        run_with_sudo -n bash -s -- --finalize-ssh "$SSH_CONNECTION"
+        return
     fi
     (( EUID == 0 )) || fail 'Run this script with sudo or as root.'
     # shellcheck source=/dev/null
