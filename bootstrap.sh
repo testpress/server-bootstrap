@@ -112,6 +112,13 @@ enroll_warpgate_key() {
     ' bash "$source" "$key"
 }
 
+apply_ufw() {
+    local output
+    if ! output=$(ufw "$@" 2>&1); then
+        fail "UFW failed: $output"
+    fi
+}
+
 stage_ssh() {
     local connection=$1 client client_port target port extra setup_source
     local bastion=46.62.209.94
@@ -129,7 +136,6 @@ stage_ssh() {
         [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'Invalid SSH port.'
     fi
 
-    printf 'Using Warpgate source IPv4 address %s.\n' "$bastion"
     setup_source=$client
     if [[ -z $connection ]]; then
         printf 'Temporary setup IPv4 address (Enter for none): ' >&3
@@ -138,7 +144,7 @@ stage_ssh() {
     [[ -z $setup_source ]] || valid_ipv4 "$setup_source" || fail 'Invalid setup IPv4 address.'
     [[ $setup_source != "$bastion" ]] || setup_source=
 
-    printf '%s\n' "$key" | ssh-keygen -lf /dev/stdin || fail 'Invalid Warpgate public key.'
+    printf '%s\n' "$key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
     [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
 
     command -v ufw >/dev/null || apt-get install -y ufw
@@ -154,15 +160,14 @@ stage_ssh() {
     fi
 
     enroll_warpgate_key "$bastion" "$key"
-    printf 'Warpgate key installed in ubuntu’s ~/.ssh/authorized_keys.\n'
     record_step "${setup_steps[2]}"
-    ufw default deny incoming
-    ufw default allow outgoing
-    ufw allow from "$bastion" to any port "$port" proto tcp comment server-bootstrap-warpgate
+    apply_ufw default deny incoming
+    apply_ufw default allow outgoing
+    apply_ufw allow from "$bastion" to any port "$port" proto tcp comment server-bootstrap-warpgate
     if [[ -n $setup_source ]]; then
-        ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
+        apply_ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
     fi
-    ufw --force enable
+    apply_ufw --force enable
     printf '%s\n' "$bastion" "$setup_source" "$port" > "$state_dir/pending"
     record_step "${setup_steps[3]}"
 }
@@ -171,25 +176,21 @@ print_resume() {
     local -a pending
     mapfile -t pending < "$state_dir/pending"
 
-    printf '\nWarpgate target details\n'
-    printf '  Target name: %s (or the name from your rollout checklist)\n' "$(hostnamectl --static)"
-    printf '  Target host: this server’s IPv4 address as reached from the bastion\n'
-    printf '  Target port: %s\n  Username: ubuntu\n' "${pending[2]}"
-    printf '  Target public host key:\n'
-    cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub
-    printf '  Ed25519 host fingerprint: '
+    printf 'Warpgate key installed for ubuntu. UFW is active.\n\n'
+    printf 'Warpgate target: %s | SSH user: ubuntu | Port: %s\n' "$(hostnamectl --static)" "${pending[2]}"
+    printf 'Ed25519 host fingerprint: '
     ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
 
     printf '\n%s\n' \
-        '1. In https://access.testpress.in/@warpgate/admin, go to Config > Targets > Add target > SSH.' \
-        '   Use the details above, Direct connection, and Warpgate’s own key (client-ed25519).' \
-        '   Save with roles unset. If you lack access, send the details above and target IP to an admin or target-adder.' \
-        '2. An admin selects Check host key, compares the fingerprint above, and clicks Trust if it matches. Then they grant access.' \
-        '3. Keep this session open. Log in through Warpgate as ubuntu and run this on the target:'
-    printf '\n'
-    printf 'curl -fsSL %s | bash -s -- --finalize-ssh\n' "$installer"
-    printf '\nIf noninteractive sudo is unavailable, stop and arrange an approved admin path.\n'
-    printf 'Do not enter the vault password in a recorded session.\n'
+        'Add an SSH target at https://access.testpress.in/@warpgate/admin using the server IP, Direct connection, and client-ed25519.' \
+        'If you lack access, share the target details and IP with an admin or target-adder.' \
+        'An admin checks the host fingerprint, clicks Trust if it matches, and grants access.' \
+        '' \
+        '=== NEXT: Finalize through Warpgate ===' \
+        'Keep this session open. In a new Warpgate session as ubuntu, run the command below.' \
+        'It requires noninteractive sudo. Never enter the vault password in a recorded session.' \
+        ''
+    printf '  curl -fsSL %s | bash -s -- --finalize-ssh\n\n' "$installer"
 }
 
 finalize_ssh() {
@@ -241,7 +242,7 @@ run_with_sudo() {
         printf '%s\n' 'set +x' 'set -euo pipefail'
         declare -p state_dir installer setup_steps
         declare -f fail open_terminal record_step show_progress setup_hostname \
-            setup_ubuntu_user valid_ipv4 enroll_warpgate_key stage_ssh print_resume \
+            setup_ubuntu_user valid_ipv4 enroll_warpgate_key apply_ufw stage_ssh print_resume \
             finalize_ssh run_with_sudo main
         printf '%s\n' 'main "$@"'
     } | sudo "$@"
@@ -282,7 +283,6 @@ main() {
                 record_step "${setup_steps[1]}"
                 stage_ssh "${2-${SSH_CONNECTION:-}}"
             fi
-            show_progress
             print_resume
             ;;
         *) fail 'Run without arguments for setup, or use --status or --finalize-ssh.' ;;
