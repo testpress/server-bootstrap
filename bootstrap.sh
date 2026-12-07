@@ -15,6 +15,14 @@ open_terminal() {
     { exec 3<>/dev/tty; } 2>/dev/null || fail 'Run this script from an interactive terminal.'
 }
 
+highlight() {
+    if [[ -t 1 && -n ${TERM:-} && $TERM != dumb && -z ${NO_COLOR:-} ]]; then
+        printf '\033[1;%sm%s\033[0m\n' "$1" "$2"
+    else
+        printf '%s\n' "$2"
+    fi
+}
+
 record_step() {
     printf '%s\n' "$1" >> "$state_dir/steps.log"
 }
@@ -32,7 +40,7 @@ setup_hostname() {
     local current requested
 
     current=$(hostnamectl --static)
-    printf '\n=== 1. Hostname ===\n\n' >&3
+    { printf '\n'; highlight 36 '=== 1. Hostname ==='; printf '\n'; } >&3
     printf 'Hostname [%s]: ' "$current" >&3
     IFS= read -r requested <&3 || fail 'Could not read hostname.'
     requested=${requested:-$current}
@@ -53,7 +61,7 @@ setup_hostname() {
 setup_ubuntu_user() {
     local password confirmation
 
-    printf '\n=== 2. Ubuntu account ===\n\n' >&3
+    { printf '\n'; highlight 36 '=== 2. Ubuntu account ==='; printf '\n'; } >&3
     printf '%s\n' \
         'Testpress Vault: https://vault.testpress.in' \
         '  Existing project: Copy the saved project password.' \
@@ -123,7 +131,7 @@ stage_ssh() {
     local connection=$1 client client_port target port extra setup_source
     local bastion=46.62.209.94
     local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
-    printf '\n=== 3. Warpgate and firewall ===\n\n' >&3
+    { printf '\n'; highlight 36 '=== 3. Warpgate and firewall ==='; printf '\n'; } >&3
     read -r client client_port target port extra <<< "$connection"
     if [[ -n $connection ]]; then
         valid_ipv4 "$client" && [[ $port =~ ^[1-9][0-9]{0,4}$ ]] &&
@@ -185,12 +193,14 @@ print_resume() {
         'Add an SSH target at https://access.testpress.in/@warpgate/admin using the server IP, Direct connection, and client-ed25519.' \
         'If you lack access, share the target details and IP with an admin or target-adder.' \
         'An admin checks the host fingerprint, clicks Trust if it matches, and grants access.' \
-        '' \
-        '=== NEXT: Finalize through Warpgate ===' \
+        ''
+    highlight 33 '=== NEXT: Finalize through Warpgate ==='
+    printf '%s\n' \
         'Keep this session open. In a new Warpgate session as ubuntu, run the command below.' \
         'It requires noninteractive sudo. Never enter the vault password in a recorded session.' \
         ''
-    printf '  curl -fsSL %s | bash -s -- --finalize-ssh\n\n' "$installer"
+    highlight 32 "  curl -fsSL $installer | bash -s -- --finalize-ssh"
+    printf '\n'
 }
 
 finalize_ssh() {
@@ -241,7 +251,7 @@ run_with_sudo() {
     {
         printf '%s\n' 'set +x' 'set -euo pipefail'
         declare -p state_dir installer setup_steps
-        declare -f fail open_terminal record_step show_progress setup_hostname \
+        declare -f fail open_terminal highlight record_step show_progress setup_hostname \
             setup_ubuntu_user valid_ipv4 enroll_warpgate_key apply_ufw stage_ssh print_resume \
             finalize_ssh run_with_sudo main
         printf '%s\n' 'main "$@"'
