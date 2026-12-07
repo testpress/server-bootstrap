@@ -218,7 +218,7 @@ print_resume() {
     highlight 33 '=== 5. Finalize through Warpgate ==='
     printf '%s\n' \
         'Keep this session open. In a new Warpgate session as ubuntu, run the command below.' \
-        'It requires noninteractive sudo. Never enter the vault password in a recorded session.' \
+        'Sudo may prompt for the ubuntu password. Warpgate recordings may capture hidden input.' \
         ''
     highlight 32 "  curl -fsSL $installer | bash -s -- --finalize-ssh"
     printf '\n'
@@ -286,7 +286,9 @@ main() {
     fi
     if (( EUID != 0 )) && [[ ${1:-} == --finalize-ssh ]]; then
         [[ -n ${SSH_CONNECTION:-} ]] || fail 'Run this from a fresh Warpgate SSH session.'
-        run_with_sudo -n bash -s -- --finalize-ssh "$SSH_CONNECTION"
+        open_terminal
+        printf 'Sudo may prompt for the ubuntu password. Warpgate may record it even when input is hidden.\n' >&3
+        run_with_sudo bash -s -- --finalize-ssh "$SSH_CONNECTION"
         return
     fi
     (( EUID == 0 )) || fail 'Run this script with sudo or as root.'
