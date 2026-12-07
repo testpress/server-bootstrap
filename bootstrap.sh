@@ -151,10 +151,6 @@ stage_ssh() {
         fail 'Standalone nftables is active or enabled. Review firewall ownership first.'
     fi
 
-    setup_hostname
-    record_step "${setup_steps[0]}"
-    setup_ubuntu_user
-    record_step "${setup_steps[1]}"
     enroll_warpgate_key "$bastion" "$key"
     record_step "${setup_steps[2]}"
     ufw default deny incoming
@@ -264,6 +260,10 @@ main() {
             if [[ ! -f $state_dir/pending ]]; then
                 open_terminal
                 : > "$state_dir/steps.log"
+                setup_hostname
+                record_step "${setup_steps[0]}"
+                setup_ubuntu_user
+                record_step "${setup_steps[1]}"
                 stage_ssh "${2-${SSH_CONNECTION:-}}"
             fi
             show_progress
