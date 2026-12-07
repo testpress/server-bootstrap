@@ -189,7 +189,9 @@ print_resume() {
         '3. Keep your setup session open. Open a fresh Warpgate SSH session as ubuntu,' \
         '   then run this command on the target:'
     printf '\n'
-    printf 'curl -fsSL %s | sudo -n bash -s -- --finalize-ssh "${SSH_CONNECTION:-}"\n' "$installer"
+    printf '%s\n' '(bootstrap_file=$(mktemp) || exit; trap '\''rm -f -- "$bootstrap_file"'\'' EXIT'
+    printf ' curl -fsSL %s -o "$bootstrap_file" &&\n' "$installer"
+    printf '%s\n' ' bash "$bootstrap_file" --finalize-ssh)'
     printf '\nIf noninteractive sudo is unavailable, stop and arrange an approved admin path.\n'
     printf 'Do not enter the vault password in a recorded session.\n'
 }
@@ -238,6 +240,11 @@ finalize_ssh() {
 }
 
 main() {
+    if (( EUID != 0 )) && [[ ${1:-} == --finalize-ssh ]]; then
+        [[ -n ${SSH_CONNECTION:-} ]] || fail 'Run this from a fresh Warpgate SSH session.'
+        [[ -f $0 ]] || fail 'Download the script before running --finalize-ssh.'
+        exec sudo -n bash -- "$0" --finalize-ssh "$SSH_CONNECTION"
+    fi
     (( EUID == 0 )) || fail 'Run this script with sudo or as root.'
     # shellcheck source=/dev/null
     . /etc/os-release
@@ -251,7 +258,7 @@ main() {
 
     case ${1:---setup} in
         --status) show_progress ;;
-        --finalize-ssh) finalize_ssh "${2:-}" ;;
+        --finalize-ssh) finalize_ssh "${2-${SSH_CONNECTION:-}}" ;;
         --setup)
             [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
             if [[ ! -f $state_dir/pending ]]; then
