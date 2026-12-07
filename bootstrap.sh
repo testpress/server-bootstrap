@@ -295,13 +295,21 @@ finalize_ssh() {
         systemd-run --quiet --unit="$timer" --on-active=120s -- "$ufw_bin" \
             allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
         ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
-        printf '\nOpen a fresh Warpgate SSH session as ubuntu. If it works, press Enter here within 90 seconds: ' >&3
+    else
+        printf 'No temporary SSH rule to remove.\n' >&3
+    fi
+    {
+        printf '\nFrom a new terminal on your workstation, replace <your-email> with your Warpgate email and run:\n'
+        paint '1;32' "  ssh -p 2222 \"<your-email>:$(hostnamectl --static)@access.testpress.in\""
+        printf '\nIf you used a different target name in Warpgate, substitute it here.\n\n'
+    } >&3
+    if [[ -n $setup_source ]]; then
+        printf 'If login works, press Enter here within 90 seconds: ' >&3
         if ! IFS= read -r -t 90 answer <&3 || [[ -n $answer ]]; then
             fail 'Change not confirmed. The scheduled rollback will restore temporary SSH access.'
         fi
         systemctl stop "$timer.timer"
     else
-        printf 'No temporary SSH rule to remove. Open a fresh Warpgate SSH session as ubuntu.\n' >&3
         printf 'If login works, press Enter here to finish: ' >&3
         if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
             fail 'Warpgate login was not confirmed.'
