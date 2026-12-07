@@ -258,6 +258,10 @@ print_warpgate_setup() {
     printf '\n   Click Update configuration. Have an admin grant the appropriate access role.\n\n'
     info 'If Check host key is unavailable, save with roles unset, then reopen the target.'
     info 'If you lack access, share these details with an admin or target-adder.'
+    printf '\n' >&3
+    warn 'Press Enter after the Warpgate target is trusted and access is granted.' >&3
+    printf 'This shows step 5. No firewall rule is removed yet.\n> ' >&3
+    IFS= read -r <&3 || fail 'Setup is saved. Rerun bootstrap to resume the Warpgate handoff.'
 }
 
 finalize_ssh() {
@@ -282,7 +286,7 @@ finalize_ssh() {
             fail 'Wait for the previous SSH rollback to finish before retrying.'
         fi
         printf 'Setup temporarily allowed direct SSH from your setup IP %s (TCP port %s).\n' "$setup_source" "$port" >&3
-        warn 'When the Warpgate target is trusted and access is granted, press Enter to remove that rule.' >&3
+        warn 'Press Enter to remove the temporary SSH rule.' >&3
         printf 'Press Ctrl+C to leave access as it is.\n> ' >&3
         if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
             fail 'Temporary SSH rule was not removed.'
