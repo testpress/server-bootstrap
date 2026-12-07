@@ -194,6 +194,9 @@ print_resume() {
         'If you lack access, share the target details and IP with an admin or target-adder.' \
         'An admin checks the host fingerprint, clicks Trust if it matches, and grants access.' \
         ''
+    printf 'Once Warpgate access is granted, press Enter to show the finalize command: ' >&3
+    IFS= read -r <&3 || fail 'Setup is saved. Rerun bootstrap to resume the Warpgate handoff.'
+    printf '\n'
     highlight 33 '=== NEXT: Finalize through Warpgate ==='
     printf '%s\n' \
         'Keep this session open. In a new Warpgate session as ubuntu, run the command below.' \
@@ -284,8 +287,8 @@ main() {
         --finalize-ssh) finalize_ssh "${2-${SSH_CONNECTION:-}}" ;;
         --setup)
             [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
+            open_terminal
             if [[ ! -f $state_dir/pending ]]; then
-                open_terminal
                 : > "$state_dir/steps.log"
                 setup_hostname
                 record_step "${setup_steps[0]}"

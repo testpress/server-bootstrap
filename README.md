@@ -21,4 +21,4 @@ Run the command as your SSH user. The script detects the connection before reque
 - Enables UFW with inbound traffic denied by default and SSH allowed from the Warpgate source `46.62.209.94` and, if needed, your temporary setup address. Prints the target host key and resume command.
 - Leaves application ports closed. Open them as needed during project deployment.
 - Records completed steps in the root-only `/var/lib/server-bootstrap/steps.log`. Use `sudo bash bootstrap.sh --status` with a local copy to view progress.
-- After an admin verifies the target and grants access, run the printed resume command in a fresh Warpgate session on the target. The script detects the SSH source before invoking noninteractive sudo. It removes the temporary SSH rule and restores it automatically unless you confirm another login works.
+- After an admin verifies the target and grants access, press Enter to reveal the finalize command. Run it in a fresh Warpgate session on the target. The script detects the SSH source before invoking noninteractive sudo and restores the temporary SSH rule unless you confirm another login works.
