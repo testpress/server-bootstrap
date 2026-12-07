@@ -194,7 +194,12 @@ print_resume() {
         'If you lack access, share the target details and IP with an admin or target-adder.' \
         'An admin checks the host fingerprint, clicks Trust if it matches, and grants access.' \
         ''
-    printf 'Once Warpgate access is granted, press Enter to show the finalize command: ' >&3
+    {
+        highlight 33 '=== WAITING FOR WARPGATE ACCESS ==='
+        printf 'Once access is granted, continue here to reveal the finalize command.\n\n'
+        highlight 33 '[ PRESS ENTER ]'
+        printf '> '
+    } >&3
     IFS= read -r <&3 || fail 'Setup is saved. Rerun bootstrap to resume the Warpgate handoff.'
     printf '\n'
     highlight 33 '=== NEXT: Finalize through Warpgate ==='
