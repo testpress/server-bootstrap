@@ -127,6 +127,18 @@ apply_ufw() {
     fi
 }
 
+backup_ufw() {
+    local phase=$1 backup_dir
+    backup_dir=$(mktemp -d "$state_dir/ufw-$phase-XXXXXX") || fail 'Could not create UFW backup directory.'
+    if ! cp -a -- /etc/ufw /etc/default/ufw "$backup_dir/" ||
+        ! LC_ALL=C ufw status verbose > "$backup_dir/status.txt" ||
+        ! LC_ALL=C ufw show added > "$backup_dir/configured-rules.txt" ||
+        ! LC_ALL=C ufw show raw > "$backup_dir/live-rules.txt"; then
+        fail "UFW backup failed. Partial backup: $backup_dir"
+    fi
+    printf 'UFW backup: %s\n' "$backup_dir"
+}
+
 stage_ssh() {
     local connection=$1 client client_port target port extra setup_source
     local bastion=46.62.209.94
@@ -169,6 +181,7 @@ stage_ssh() {
 
     enroll_warpgate_key "$bastion" "$key"
     record_step "${setup_steps[2]}"
+    backup_ufw before-setup
     apply_ufw default deny incoming
     apply_ufw default allow outgoing
     apply_ufw allow from "$bastion" to any port "$port" proto tcp comment server-bootstrap-warpgate
@@ -258,6 +271,7 @@ finalize_ssh() {
         if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
             fail 'Temporary SSH rule was not removed.'
         fi
+        backup_ufw before-finalize
         systemd-run --quiet --unit="$timer" --on-active=120s -- "$ufw_bin" \
             allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
         ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
@@ -278,7 +292,7 @@ run_with_sudo() {
         printf '%s\n' 'set +x' 'set -euo pipefail'
         declare -p state_dir installer setup_steps
         declare -f fail open_terminal highlight record_step show_progress setup_hostname \
-            setup_ubuntu_user valid_ipv4 enroll_warpgate_key apply_ufw stage_ssh print_resume \
+            setup_ubuntu_user valid_ipv4 enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_resume \
             finalize_ssh run_with_sudo main
         printf '%s\n' 'main "$@"'
     } | sudo "$@"
