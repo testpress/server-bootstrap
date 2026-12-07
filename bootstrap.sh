@@ -258,13 +258,16 @@ print_warpgate_setup() {
     printf '\n   Click Update configuration. Have an admin grant the appropriate access role.\n\n'
     info 'If Check host key is unavailable, save with roles unset, then reopen the target.'
     info 'If you lack access, share these details with an admin or target-adder.'
-    printf '\n' >&3
-    warn 'Press Enter after the Warpgate target is trusted and access is granted.' >&3
-    printf 'This shows step 5. No firewall rule is removed yet.\n> ' >&3
-    IFS= read -r <&3 || fail 'Setup is saved. Rerun bootstrap to resume the Warpgate handoff.'
+    header 'NEXT: Run finalization from Warpgate'
+    printf '%s\n' \
+        'Keep this admin session open. Once the target is trusted and access is granted,' \
+        'log in through Warpgate as ubuntu and run this on the target:' ''
+    paint '1;32' '  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | bash -s -- --finalize-ssh'
+    printf '\n\nSetup is saved. The temporary SSH rule remains in place until you approve removal.\n'
 }
 
 finalize_ssh() {
+    local connection=$1 client client_port target target_port
     local setup_source port answer ufw_bin timer step
     local -a pending
     for step in "${setup_steps[@]}"; do
@@ -276,9 +279,13 @@ finalize_ssh() {
     mapfile -t pending < "$state_dir/pending"
     setup_source=${pending[1]}
     port=${pending[2]}
+    read -r client client_port target target_port <<< "$connection"
+    [[ $client == "${pending[0]}" && $target_port == "$port" && ${SUDO_USER:-} == ubuntu ]] ||
+        fail 'Run --finalize-ssh as ubuntu from the configured Warpgate source and SSH port.'
 
     header '[5/5] Finalize SSH access'
-    printf 'Keep this admin session open.\n\n'
+    printf 'Verified SSH source: %s (target port %s).\n' "$client" "$port"
+    printf 'Keep your original admin session open.\n\n'
     if [[ -n $setup_source ]]; then
         ufw_bin=$(command -v ufw)
         timer=server-bootstrap-ssh-rollback
@@ -341,7 +348,13 @@ main() {
         return
     fi
     if [[ ${1:-} == --finalize-ssh ]]; then
-        fail 'Resume by running bootstrap without arguments in the original admin session.'
+        if (( EUID != 0 )); then
+            [[ -n ${SSH_CONNECTION:-} ]] || fail 'Run this from a fresh Warpgate SSH session.'
+            open_terminal
+            warn 'Sudo may prompt for the ubuntu password. Warpgate may record hidden input.' >&3
+            run_with_sudo bash -s -- --finalize-ssh "$SSH_CONNECTION"
+            return
+        fi
     fi
     (( EUID == 0 )) || fail 'Run this script with sudo or as root.'
     # shellcheck source=/dev/null
@@ -356,6 +369,10 @@ main() {
 
     case ${1:---setup} in
         --status) show_progress ;;
+        --finalize-ssh)
+            open_terminal
+            finalize_ssh "${2-${SSH_CONNECTION:-}}"
+            ;;
         --setup)
             [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
             open_terminal
@@ -368,9 +385,8 @@ main() {
                 stage_ssh "${2-${SSH_CONNECTION:-}}"
             fi
             print_warpgate_setup
-            finalize_ssh
             ;;
-        *) fail 'Run without arguments for setup, or use --status.' ;;
+        *) fail 'Run without arguments for setup, or use --status or --finalize-ssh.' ;;
     esac
 }
 
