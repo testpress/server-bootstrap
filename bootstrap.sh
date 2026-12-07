@@ -192,20 +192,23 @@ print_resume() {
 
     printf 'Warpgate key installed for ubuntu. UFW is active.\n\n'
     highlight 36 '=== 4. Create the Warpgate SSH target ==='
-    printf '\n%s\n\n' 'https://access.testpress.in/@warpgate/admin#/config/targets/create/Ssh'
+    printf '\n%s\n\n' '1. Go to https://access.testpress.in/@warpgate/admin#/config/targets/create/Ssh'
+    printf '%s\n' '2. Enter the target details. Choose Direct connection and Warpgate’s own key (client-ed25519).'
     highlight 36 "Target name: $(hostnamectl --static) | SSH user: ubuntu | SSH port: ${pending[2]}"
     if valid_ipv4 "$target_ip"; then
         highlight 36 "Target IPv4: $target_ip"
     else
         printf 'Target IPv4: could not detect automatically.\n'
     fi
-    printf 'Ed25519 host fingerprint: '
+    printf '\n%s\n' '3. Click Check host key. Click Trust only if the fingerprint matches.'
+    printf '   Expected Ed25519 fingerprint: '
     ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
 
     printf '\n%s\n' \
-        'Use the server IPv4 address reachable from the bastion, Direct connection, and client-ed25519.' \
-        'If you lack access, share the target details and IP with an admin or target-adder.' \
-        'An admin checks the host fingerprint, clicks Trust if it matches, and grants access.' \
+        '4. Click Update configuration to save. Have an admin grant the appropriate access role.' \
+        '' \
+        'If Check host key is unavailable, save with roles unset first, then reopen the target.' \
+        'If you lack access, share the target details with an admin or target-adder.' \
         ''
     {
         highlight 33 '=== WAITING FOR WARPGATE ACCESS ==='
