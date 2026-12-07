@@ -4,10 +4,10 @@ Interactive setup for newly provisioned Ubuntu servers.
 
 ## Run
 
-From a terminal on the server, run:
+On a fresh Ubuntu server, use the provisioning console or an unrecorded SSH session:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/bootstrap.sh | sudo bash -s -- --setup "${SSH_CONNECTION:-}"
 ```
 
 ## What it does
@@ -15,3 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/boo
 - Prompts for the hostname and skips the change if it already matches.
 - Creates the `ubuntu` user if needed and adds it to the `sudo` group.
 - Sets the `ubuntu` password with hidden input. Copy the project password from [Testpress Vault](https://vault.testpress.in). For a new project, create a vault entry and save a generated password there first.
+- Enables UFW with inbound traffic denied by default and SSH allowed from the verified Warpgate IPv4 address and, if needed, your temporary setup address.
+- Adds the Warpgate public key for `ubuntu` and prints the target host key and resume command.
+- Records completed steps in the root-only `/var/lib/server-bootstrap/steps.log`. Use `sudo bash bootstrap.sh --status` with a local copy to view progress.
+- After an admin verifies the target and grants access, run the resume command on the target in a fresh Warpgate session. It requires noninteractive sudo to avoid prompting for a password in the recording. It removes the temporary SSH rule and restores it automatically unless you confirm another login works.
