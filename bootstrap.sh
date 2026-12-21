@@ -110,6 +110,17 @@ setup_ubuntu_user() {
     success 'The ubuntu account is configured with sudo access.'
 }
 
+setup_open_file_limit() {
+    local drop_in_dir=/etc/systemd/system.conf.d
+
+    install -d -m 0755 "$drop_in_dir"
+    install -m 0644 /dev/stdin "$drop_in_dir/60-server-bootstrap-nofile.conf" <<'EOF'
+[Manager]
+DefaultLimitNOFILE=65536:524288
+EOF
+    systemctl daemon-reload
+}
+
 valid_ipv4() {
     local octet
     [[ $1 =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
@@ -328,7 +339,7 @@ run_with_sudo() {
         printf 'TERM=%q\nNO_COLOR=%q\n' "${TERM:-}" "${NO_COLOR:-}"
         declare -p state_dir setup_steps
         declare -f fail open_terminal paint bold info success warn header kv_line record_step show_progress setup_hostname \
-            setup_ubuntu_user valid_ipv4 valid_port read_setup_connection enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
+            setup_ubuntu_user setup_open_file_limit valid_ipv4 valid_port read_setup_connection enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
             finalize_ssh run_with_sudo main
         printf '%s\n' 'main "$@"'
     } | sudo "$@"
@@ -369,6 +380,7 @@ main() {
         --setup)
             [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
             open_terminal
+            setup_open_file_limit
             if [[ ! -f $state_dir/pending ]]; then
                 read_setup_connection "${2-${SSH_CONNECTION:-}}" setup_connection
                 : > "$state_dir/steps.log"
