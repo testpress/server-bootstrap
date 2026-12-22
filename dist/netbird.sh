@@ -314,9 +314,41 @@ netbird_default_routes() {
         ip -6 -o route show table all default | sed -E 's/ expires [^ ]+//g'
 }
 
+netbird_reverse_zones() {
+    local interface=$1
+    ip -o addr show dev "$interface" | python3 -c '
+import ipaddress, sys
+
+zones = set()
+for line in sys.stdin:
+    fields = line.split()
+    for index, field in enumerate(fields[:-1]):
+        if field not in ("inet", "inet6"):
+            continue
+        try:
+            network = ipaddress.ip_network(fields[index + 1], strict=False)
+        except ValueError:
+            continue
+        if network.is_link_local or network.is_loopback or network.is_unspecified:
+            continue
+        if network.version == 4:
+            labels = (network.prefixlen + 7) // 8
+            if labels:
+                octets = str(network.network_address).split(".")[:labels]
+                zones.add(".".join(reversed(octets)) + ".in-addr.arpa")
+        else:
+            nibbles = (network.prefixlen + 3) // 4
+            if nibbles:
+                digits = network.network_address.exploded.replace(":", "")[:nibbles]
+                zones.add(".".join(reversed(digits)) + ".ip6.arpa")
+print("\n".join(sorted(zones)))
+'
+}
+
 netbird_dns_is_scoped() {
-    local interface=$1 domains default_route servers domain
+    local interface=$1 domains default_route servers zones domain
     local -a names=()
+    local -A allowed=([netbird.selfhosted]=1)
     domains=$(LC_ALL=C resolvectl domain "$interface") &&
         default_route=$(LC_ALL=C resolvectl default-route "$interface") &&
         servers=$(LC_ALL=C resolvectl dns "$interface") || return 1
@@ -324,9 +356,16 @@ netbird_dns_is_scoped() {
     [[ ${default_route##*: } == no && ${servers#*:} =~ [^[:space:]] ]] || return 1
     read -r -a names <<< "${domains#*:}"
     (( ${#names[@]} > 0 )) || return 1
+    zones=$(netbird_reverse_zones "$interface") || return 1
+    while IFS= read -r domain; do
+        if [[ -n $domain ]]; then
+            allowed["$domain"]=1
+        fi
+    done <<< "$zones"
     for domain in "${names[@]}"; do
         domain=${domain#\~}
-        [[ ${domain%.} == netbird.selfhosted ]] || return 2
+        domain=${domain%.}
+        [[ -n $domain && -n ${allowed["$domain"]:-} ]] || return 2
     done
 }
 
@@ -490,7 +529,7 @@ netbird_setup() (
         if netbird_dns_is_scoped "$interface"; then
             [[ -z ${connection[2]} ]] || break
         elif (( $? == 2 )); then
-            fail 'Expected only netbird.selfhosted on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
+            fail 'Expected only netbird.selfhosted and NetBird overlay reverse zones on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
         fi
         if (( attempt == 5 || attempt == 10 )); then
             info 'Still waiting for NetBird connectivity and split DNS…'
@@ -505,7 +544,7 @@ netbird_setup() (
         *) fail 'The connected management server is not the Testpress instance.' ;;
     esac
     netbird_dns_is_scoped "$interface" ||
-        fail 'Expected only netbird.selfhosted on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
+        fail 'Expected only netbird.selfhosted and NetBird overlay reverse zones on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
     [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||
         fail 'NetBird did not use the systemd-resolved stub.'
     info 'Verifying public DNS, upstream resolvers, and default routes…'
@@ -723,8 +762,8 @@ run_with_sudo() {
         if [[ $entry == bootstrap && $mode == --setup ]]; then
             declare -f netbird_command install_netbird netbird_profile_settings netbird_status \
                 netbird_resolver_target netbird_stub_listening set_netbird_resolver_link restore_netbird_resolver \
-                netbird_upstream_dns netbird_default_routes netbird_dns_is_scoped enroll_netbird \
-                verify_netbird_peer_dns netbird_setup \
+                netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
+                enroll_netbird verify_netbird_peer_dns netbird_setup \
                 docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup
         fi
         printf '%s "$@"\n' "$entry"
