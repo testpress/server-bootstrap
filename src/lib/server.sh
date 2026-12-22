@@ -50,6 +50,12 @@ run_with_sudo() {
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
             read_setup_connection enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
+        if [[ $entry == bootstrap && $mode == --setup ]]; then
+            declare -f netbird_command install_netbird netbird_profile_settings netbird_status \
+                netbird_resolver_target set_netbird_resolver_link restore_netbird_resolver \
+                netbird_upstream_dns netbird_default_routes netbird_dns_is_scoped enroll_netbird \
+                verify_netbird_peer_dns netbird_setup
+        fi
         printf '%s "$@"\n' "$entry"
     } | sudo bash -s -- "$mode" "$connection"
 }

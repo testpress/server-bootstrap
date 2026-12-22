@@ -1,0 +1,6 @@
+name: netbird.sh
+help: Set up Testpress NetBird on an Ubuntu server.
+
+flags:
+  - long: --rollback-dns
+    help: Restore the resolver link saved by this script.

@@ -151,6 +151,346 @@ paint() {
 
 inline_bold() { paint 1 "$1"; }
 
+netbird_command() {
+    # NetBird uses SUDO_USER to select a user profile. Run as the root service identity.
+    timeout 45s env -i PATH="$PATH" HOME=/root netbird "$@"
+}
+
+install_netbird() (
+    command -v netbird >/dev/null && exit 0
+
+    local installer
+    installer=$(mktemp) || fail 'Could not create a temporary NetBird installer.'
+    trap 'rm -f -- "$installer"' EXIT
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
+        https://pkgs.netbird.io/install.sh -o "$installer" ||
+        fail 'Could not download the official NetBird installer.'
+    SKIP_UI_APP=true sh "$installer" || fail 'NetBird installation failed.'
+    command -v netbird >/dev/null || fail 'The installer did not install the NetBird CLI.'
+)
+
+netbird_profile_settings() {
+    python3 - <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+directory = pathlib.Path("/var/lib/netbird")
+try:
+    active = json.loads((directory / "active_profile.json").read_text())
+    if active["name"] != "default":
+        sys.exit("NetBird is using a non-default profile. Review it before running setup.")
+    settings = json.loads((directory / "default.json").read_text())
+    url = settings.get("ManagementURL") or {}
+    management = f"{url['Scheme']}://{url['Host']}" if url else ""
+    interface = settings.get("WgIface") or "wt0"
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", interface):
+        sys.exit("Could not identify the NetBird interface.")
+    owners = settings.get("Owners") or []
+    if owners not in ([], ["uid:0"]):
+        sys.exit("The active NetBird profile belongs to another user. Review ownership first.")
+    required = {
+        "DisableClientRoutes": True,
+        "DisableServerRoutes": True,
+        "DisableDNS": False,
+        "DisableFirewall": True,
+        "DisableAutoConnect": False,
+        "ServerSSHAllowed": False,
+    }
+    print(management)
+    print(interface)
+    print(owners[0] if owners else "unowned")
+    print("ready" if all(settings.get(key) is value for key, value in required.items()) else "different")
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit("Could not read the NetBird service profile from /var/lib/netbird.")
+PY
+}
+
+netbird_status() {
+    netbird_command status --json | python3 -c '
+import ipaddress, json, re, sys
+
+try:
+    status = json.load(sys.stdin)
+    if not isinstance(status, dict):
+        sys.exit("Expected a NetBird status object.")
+except ValueError:
+    sys.exit("NetBird status did not contain valid JSON.")
+management = status.get("management") or {}
+signal = status.get("signal") or {}
+address = status.get("netbirdIp") or status.get("netbirdIpv6") or ""
+ready = False
+if address:
+    try:
+        ready = not ipaddress.ip_interface(address).ip.is_unspecified
+    except ValueError:
+        pass
+print(status.get("daemonStatus") or "Unknown")
+print(management.get("url") or "")
+print(address if ready and management.get("connected") and signal.get("connected") else "")
+print("ssh-enabled" if (status.get("sshServer") or {}).get("enabled") else "ssh-disabled")
+peers = (status.get("peers") or {}).get("details") or []
+seen = set()
+for peer in sorted(peers, key=lambda peer: peer.get("status") != "Connected"):
+    name = (peer.get("fqdn") or "").lower().rstrip(".")
+    if name not in seen and re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+netbird\.selfhosted", name):
+        seen.add(name)
+        print(name)
+'
+}
+
+netbird_resolver_target() {
+    [[ -L /etc/resolv.conf ]] && readlink -f /etc/resolv.conf
+}
+
+set_netbird_resolver_link() (
+    local target=$1 directory
+    directory=$(mktemp -d /etc/.server-bootstrap-dns.XXXXXX) || exit 1
+    trap 'rm -rf -- "$directory"' EXIT
+    ln -s -- "$target" "$directory/resolv.conf" &&
+        mv -Tf -- "$directory/resolv.conf" /etc/resolv.conf
+)
+
+restore_netbird_resolver() {
+    local backup=$state_dir/netbird-resolv.conf target
+    if [[ ! -L $backup ]]; then
+        info 'No resolver link change was saved by NetBird setup.'
+        return
+    fi
+
+    target=$(netbird_resolver_target) || fail 'The current resolver is no longer managed by this script.'
+    case $target in
+        /run/systemd/resolve/stub-resolv.conf)
+            target=$(readlink -- "$backup") || fail 'Could not read the saved resolver link.'
+            set_netbird_resolver_link "$target" || fail "Could not restore the resolver link from $backup."
+            ;;
+        /run/systemd/resolve/resolv.conf) ;;
+        *) fail "The resolver link changed outside setup. Review $backup before restoring it." ;;
+    esac
+    rm -- "$backup" || fail "Could not remove the saved resolver link at $backup."
+    success 'Restored the original systemd-resolved uplink link.'
+}
+
+netbird_upstream_dns() {
+    local interface=$1
+    LC_ALL=C resolvectl dns | awk -v link="($interface):" '
+        $0 ~ /^(Global:|Link )/ && index($0, link) == 0 {
+            sub(/^[^:]+:[[:space:]]*/, "")
+            if (length($0)) print
+        }
+    '
+}
+
+netbird_default_routes() {
+    ip -4 -o route show table all default &&
+        ip -6 -o route show table all default | sed -E 's/ expires [^ ]+//g'
+}
+
+netbird_dns_is_scoped() {
+    local interface=$1 domains default_route servers domain
+    local -a names=()
+    domains=$(LC_ALL=C resolvectl domain "$interface") &&
+        default_route=$(LC_ALL=C resolvectl default-route "$interface") &&
+        servers=$(LC_ALL=C resolvectl dns "$interface") || return 1
+    [[ ${default_route##*: } != yes ]] || return 2
+    [[ ${default_route##*: } == no && ${servers#*:} =~ [^[:space:]] ]] || return 1
+    read -r -a names <<< "${domains#*:}"
+    (( ${#names[@]} > 0 )) || return 1
+    for domain in "${names[@]}"; do
+        domain=${domain#\~}
+        [[ ${domain%.} == netbird.selfhosted ]] || return 2
+    done
+}
+
+enroll_netbird() (
+    local key
+    set +x
+    ulimit -c 0
+    open_terminal
+    printf 'One-time NetBird setup key: ' >&3
+    if ! IFS= read -rs key <&3; then
+        printf '\n' >&3
+        fail 'Could not read the NetBird setup key.'
+    fi
+    printf '\n' >&3
+    [[ -n $key ]] || fail 'The NetBird setup key cannot be empty.'
+
+    # The file argument refers to an anonymous pipe. Keep the key out of argv and logs.
+    netbird_command up "$@" --setup-key-file <(printf '%s\n' "$key") >/dev/null 2>&1 ||
+        fail 'NetBird registration failed. Check the setup key and management server, then retry.'
+)
+
+verify_netbird_peer_dns() {
+    local interface=$1 peer
+    shift
+    (( $# > 0 )) || fail 'NetBird did not list any peers under netbird.selfhosted. Check peer access and rerun setup.'
+    for peer in "$@"; do
+        if timeout 8s resolvectl --cache=no --protocol=dns --interface="$interface" query "$peer" >/dev/null 2>&1; then
+            success "Private DNS resolves $peer."
+            return
+        fi
+    done
+    fail 'Private DNS could not be verified. Check DNS and access for the discovered NetBird peers, then rerun setup.'
+}
+
+netbird_setup() (
+    local target upstream current_upstream routes current_routes profile status interface owner stage
+    local original_link_changed=0 connection_started=0 dns_verified=0
+    local -a settings connection up_options
+    local management=https://netbird.testpress.in
+    local public_domain=example.com
+    local enrollment_marker=$state_dir/netbird-registered
+    export LC_ALL=C
+
+    command -v python3 >/dev/null || fail 'Python 3 is required to read NetBird status.'
+    systemctl is-active --quiet systemd-resolved.service &&
+        systemctl is-enabled --quiet systemd-resolved.service ||
+        fail 'Enable systemd-resolved and confirm the host DNS configuration before running NetBird setup.'
+    resolvectl --cache=no --help >/dev/null 2>&1 ||
+        fail 'The resolver must support uncached DNS checks (systemd 248 or later).'
+
+    target=$(netbird_resolver_target) ||
+        fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink.'
+    case $target in
+        /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf) ;;
+        *) fail 'The host uses a different resolver. Migrate its upstream DNS to systemd-resolved before running setup.' ;;
+    esac
+    [[ -r /run/systemd/resolve/stub-resolv.conf ]] &&
+        ss -Hlnu 'sport = :53' | grep -E '127\.0\.0\.53:53[[:space:]]' >/dev/null ||
+        fail 'The systemd-resolved DNS stub is not listening.'
+    timeout 10s getent ahosts "$public_domain" >/dev/null ||
+        fail 'Public DNS must be working before NetBird setup.'
+
+    header 'NetBird setup'
+    install_netbird || fail 'NetBird installation did not complete.'
+    systemctl is-active --quiet netbird.service ||
+        fail 'NetBird service is not running. Review its configuration before starting it.'
+    profile=$(netbird_profile_settings) || fail 'Could not verify the default NetBird service profile.'
+    mapfile -t settings <<< "$profile"
+    interface=${settings[1]}
+    owner=${settings[2]}
+    upstream=$(netbird_upstream_dns "$interface") || fail 'Could not inspect existing upstream DNS.'
+    [[ -n $upstream ]] || fail 'No DNS upstream independent of NetBird was found.'
+    routes=$(netbird_default_routes) || fail 'Could not record the current default routes.'
+
+    status=$(netbird_status) || fail 'Could not read NetBird daemon status.'
+    mapfile -t connection <<< "$status"
+    stage=${connection[0]}
+    case ${settings[0]} in
+        "$management"|"$management:443"|"$management/"|"$management:443/") ;;
+        ''|https://api.netbird.io|https://api.netbird.io:443)
+            [[ $stage == NeedsLogin && -z ${connection[2]} ]] ||
+                fail 'NetBird is configured for another management server. The existing connection was preserved.'
+            ;;
+        *) fail 'NetBird is configured for another management server. The existing connection was preserved.' ;;
+    esac
+
+    case $stage in
+        Connected)
+            [[ ${settings[3]} == ready && ${connection[3]} == ssh-disabled ]] ||
+                fail 'The connected profile has different settings. Apply the requested flags during a maintenance window.'
+            [[ $target == /run/systemd/resolve/stub-resolv.conf ]] && netbird_dns_is_scoped "$interface" ||
+                fail 'The connected profile does not have safe split DNS. Review its DNS policy during a maintenance window.'
+            ;;
+        NeedsLogin)
+            [[ ! -e $enrollment_marker ]] ||
+                fail 'This server was already enrolled. Review the existing peer before re-registering.'
+            ;;
+        Idle) ;;
+        *) fail "NetBird is in state $stage. Resolve the existing connection or login issue before retrying." ;;
+    esac
+
+    trap '
+        result=$?
+        if (( result != 0 && dns_verified == 0 )); then
+            if (( connection_started )); then
+                netbird_command down >/dev/null 2>&1 ||
+                    warn "Could not disconnect the session started by setup. Check NetBird DNS policy."
+                systemctl disable netbird.service >/dev/null 2>&1 ||
+                    warn "Could not suspend NetBird startup after failed setup."
+            fi
+            if (( original_link_changed )); then
+                restore_netbird_resolver
+            fi
+        fi
+        exit "$result"
+    ' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if [[ $target == /run/systemd/resolve/resolv.conf ]]; then
+        [[ ! -e $state_dir/netbird-resolv.conf && ! -L $state_dir/netbird-resolv.conf ]] ||
+            fail 'A prior resolver backup exists. Run --rollback-dns before trying again.'
+        cp -a -- /etc/resolv.conf "$state_dir/netbird-resolv.conf" || fail 'Could not save the original resolver link.'
+        original_link_changed=1
+        set_netbird_resolver_link /run/systemd/resolve/stub-resolv.conf || fail 'Could not select the resolver stub.'
+    fi
+
+    if [[ $owner == unowned ]]; then
+        netbird_command profile claim default --owner uid:0 >/dev/null ||
+            fail 'Could not assign the unattended NetBird profile to root.'
+    fi
+    up_options=(--management-url "$management" --disable-dns=false --disable-client-routes
+        --disable-server-routes --allow-server-ssh=false --disable-firewall --disable-auto-connect=false --no-browser)
+    case $stage in
+        NeedsLogin)
+            connection_started=1
+            enroll_netbird "${up_options[@]}" || exit 1
+            touch -- "$enrollment_marker" || fail 'Could not record that this peer was enrolled.'
+            ;;
+        Idle)
+            connection_started=1
+            netbird_command up "${up_options[@]}" >/dev/null 2>&1 ||
+                fail 'Could not reconnect the existing profile. No new setup key was requested.'
+            ;;
+    esac
+
+    local attempt
+    for ((attempt = 1; attempt <= 15; attempt++)); do
+        status=$(netbird_status) || fail 'Lost contact with the NetBird daemon.'
+        mapfile -t connection <<< "$status"
+        if netbird_dns_is_scoped "$interface"; then
+            [[ -z ${connection[2]} ]] || break
+        elif (( $? == 2 )); then
+            fail 'Expected only netbird.selfhosted on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
+        fi
+        sleep 2
+    done
+    [[ ${connection[0]} == Connected && -n ${connection[2]} && ${connection[3]} == ssh-disabled ]] &&
+        systemctl is-active --quiet netbird.service ||
+        fail 'NetBird is not fully connected with an assigned address and SSH disabled.'
+    case ${connection[1]} in
+        "$management"|"$management:443"|"$management/"|"$management:443/") ;;
+        *) fail 'The connected management server is not the Testpress instance.' ;;
+    esac
+    netbird_dns_is_scoped "$interface" ||
+        fail 'Expected only netbird.selfhosted on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
+    [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||
+        fail 'NetBird did not use the systemd-resolved stub.'
+    current_upstream=$(netbird_upstream_dns "$interface") || fail 'Could not recheck existing upstream DNS.'
+    [[ $current_upstream == "$upstream" ]] || fail 'The upstream DNS configuration changed during setup.'
+    timeout 10s resolvectl --cache=no --protocol=dns query "$public_domain" >/dev/null &&
+        timeout 10s getent ahosts "$public_domain" >/dev/null ||
+        fail 'Public DNS failed after NetBird setup.'
+    profile=$(netbird_profile_settings) || fail 'Could not confirm saved NetBird settings.'
+    mapfile -t settings <<< "$profile"
+    [[ ${settings[2]} == uid:0 && ${settings[3]} == ready ]] ||
+        fail 'The requested NetBird settings were not saved to the root-owned profile.'
+    current_routes=$(netbird_default_routes) || fail 'Could not verify the current default routes.'
+    [[ $current_routes == "$routes" ]] || fail 'Default routes changed during setup.'
+    systemctl enable netbird.service >/dev/null &&
+        systemctl is-enabled --quiet netbird.service ||
+        fail 'Could not enable NetBird at boot.'
+    touch -- "$enrollment_marker" || fail 'Could not record that this peer is enrolled.'
+    dns_verified=1
+
+    success "NetBird management and signal connected. Address: ${connection[2]}"
+    success 'Public DNS resolves through the existing upstream configuration.'
+    verify_netbird_peer_dns "$interface" "${connection[@]:4:5}"
+)
+
 fail() {
     { paint '1;31' 'Error:'; printf ' %s\n' "$*"; } >&2
     exit 1
@@ -233,6 +573,12 @@ run_with_sudo() {
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
             read_setup_connection enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
+        if [[ $entry == bootstrap && $mode == --setup ]]; then
+            declare -f netbird_command install_netbird netbird_profile_settings netbird_status \
+                netbird_resolver_target set_netbird_resolver_link restore_netbird_resolver \
+                netbird_upstream_dns netbird_default_routes netbird_dns_is_scoped enroll_netbird \
+                verify_netbird_peer_dns netbird_setup
+        fi
         printf '%s "$@"\n' "$entry"
     } | sudo bash -s -- "$mode" "$connection"
 }
