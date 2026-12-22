@@ -89,103 +89,6 @@ normalize_input() {
   done
 }
 
-setup_hostname() {
-    local current requested
-
-    current=$(hostnamectl --static)
-    header '[1/5] Hostname' >&3
-    printf 'Hostname [%s]: ' "$current" >&3
-    IFS= read -r requested <&3 || fail 'Could not read hostname.'
-    requested=${requested:-$current}
-
-    if [[ $requested == "$current" ]]; then
-        printf 'Hostname is already %s. Skipping.\n' "$current"
-        return
-    fi
-
-    if [[ ! $requested =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
-        fail 'Use a hostname of 1–63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.'
-    fi
-
-    hostnamectl set-hostname "$requested"
-    success "Hostname set to $requested."
-}
-
-setup_ubuntu_user() {
-    local password confirmation
-
-    header '[2/5] Ubuntu account' >&3
-    printf '%s\n' \
-        'Testpress Vault: https://vault.testpress.in' \
-        '  Existing project: Copy the saved project password.' \
-        '  New project: Create an entry and generate a 16-character password here:' \
-        '               https://vault.testpress.in/#/tools/generator' \
-        '               Save the entry, then paste the password below.' >&3
-    if getent passwd ubuntu >/dev/null; then
-        printf 'The ubuntu account already exists. This will set its password and ensure sudo access.\n' >&3
-    fi
-
-    printf '\nPassword for ubuntu (hidden): ' >&3
-    IFS= read -rs password <&3 || fail 'Could not read password.'
-    printf '\nConfirm password (hidden): ' >&3
-    IFS= read -rs confirmation <&3 || fail 'Could not read password confirmation.'
-    printf '\n' >&3
-
-    [[ -n $password ]] || fail 'Password cannot be empty.'
-    [[ $password == "$confirmation" ]] || fail 'Passwords do not match.'
-
-    if ! getent passwd ubuntu >/dev/null; then
-        useradd --create-home --shell /bin/bash ubuntu
-    fi
-    printf 'ubuntu:%s\n' "$password" | chpasswd
-    unset password confirmation
-    usermod --append --groups sudo ubuntu
-    success 'The ubuntu account is configured with sudo access.'
-}
-
-bootstrap() {
-    local mode=$1 connection=$2
-    local -a setup_connection
-    if (( EUID != 0 )); then
-        case $mode in
-            --setup)
-                run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user
-                return
-                ;;
-            --finalize-ssh)
-                warn_finalize
-                run_with_sudo bootstrap "$mode" "$SSH_CONNECTION" setup_hostname setup_ubuntu_user
-                return
-                ;;
-        esac
-    fi
-    require_root
-    lock_bootstrap
-
-    case $mode in
-        --status) show_progress ;;
-        --finalize-ssh)
-            open_terminal
-            finalize_ssh "$connection" '[5/5] Finalize SSH access'
-            ;;
-        --setup)
-            [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
-            open_terminal
-            if [[ ! -f $state_dir/pending ]]; then
-                read_setup_connection "$connection" setup_connection
-                : > "$state_dir/steps.log"
-                setup_hostname
-                record_step hostname-configured
-                setup_ubuntu_user
-                record_step ubuntu-sudo-and-password-configured
-                stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
-            fi
-            print_warpgate_setup '[4/5] Create the Warpgate SSH target' dist/bootstrap.sh
-            ;;
-        *) fail 'Run without arguments for setup, or use --status or --finalize-ssh.' ;;
-    esac
-}
-
 enable_auto_colors() {
   if [[ -z ${NO_COLOR+x} && ! -t 1 ]]; then
     NO_COLOR=1
@@ -650,6 +553,103 @@ parse_requirements() {
 initialize() {
   declare -g version=""
   set +x; set -euo pipefail
+
+  setup_hostname() {
+      local current requested
+
+      current=$(hostnamectl --static)
+      header '[1/5] Hostname' >&3
+      printf 'Hostname [%s]: ' "$current" >&3
+      IFS= read -r requested <&3 || fail 'Could not read hostname.'
+      requested=${requested:-$current}
+
+      if [[ $requested == "$current" ]]; then
+          printf 'Hostname is already %s. Skipping.\n' "$current"
+          return
+      fi
+
+      if [[ ! $requested =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+          fail 'Use a hostname of 1–63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.'
+      fi
+
+      hostnamectl set-hostname "$requested"
+      success "Hostname set to $requested."
+  }
+
+  setup_ubuntu_user() {
+      local password confirmation
+
+      header '[2/5] Ubuntu account' >&3
+      printf '%s\n' \
+          'Testpress Vault: https://vault.testpress.in' \
+          '  Existing project: Copy the saved project password.' \
+          '  New project: Create an entry and generate a 16-character password here:' \
+          '               https://vault.testpress.in/#/tools/generator' \
+          '               Save the entry, then paste the password below.' >&3
+      if getent passwd ubuntu >/dev/null; then
+          printf 'The ubuntu account already exists. This will set its password and ensure sudo access.\n' >&3
+      fi
+
+      printf '\nPassword for ubuntu (hidden): ' >&3
+      IFS= read -rs password <&3 || fail 'Could not read password.'
+      printf '\nConfirm password (hidden): ' >&3
+      IFS= read -rs confirmation <&3 || fail 'Could not read password confirmation.'
+      printf '\n' >&3
+
+      [[ -n $password ]] || fail 'Password cannot be empty.'
+      [[ $password == "$confirmation" ]] || fail 'Passwords do not match.'
+
+      if ! getent passwd ubuntu >/dev/null; then
+          useradd --create-home --shell /bin/bash ubuntu
+      fi
+      printf 'ubuntu:%s\n' "$password" | chpasswd
+      unset password confirmation
+      usermod --append --groups sudo ubuntu
+      success 'The ubuntu account is configured with sudo access.'
+  }
+
+  bootstrap() {
+      local mode=$1 connection=$2
+      local -a setup_connection
+      if (( EUID != 0 )); then
+          case $mode in
+              --setup)
+                  run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user
+                  return
+                  ;;
+              --finalize-ssh)
+                  warn_finalize
+                  run_with_sudo bootstrap "$mode" "$SSH_CONNECTION" setup_hostname setup_ubuntu_user
+                  return
+                  ;;
+          esac
+      fi
+      require_root
+      lock_bootstrap
+
+      case $mode in
+          --status) show_progress ;;
+          --finalize-ssh)
+              open_terminal
+              finalize_ssh "$connection" '[5/5] Finalize SSH access'
+              ;;
+          --setup)
+              [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
+              open_terminal
+              if [[ ! -f $state_dir/pending ]]; then
+                  read_setup_connection "$connection" setup_connection
+                  : > "$state_dir/steps.log"
+                  setup_hostname
+                  record_step hostname-configured
+                  setup_ubuntu_user
+                  record_step ubuntu-sudo-and-password-configured
+                  stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
+              fi
+              print_warpgate_setup '[4/5] Create the Warpgate SSH target' dist/bootstrap.sh
+              ;;
+          *) fail 'Run without arguments for setup, or use --status or --finalize-ssh.' ;;
+      esac
+  }
 
 }
 

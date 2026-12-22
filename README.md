@@ -20,7 +20,7 @@ After verifying the target and granting access, connect through Warpgate and run
 
 ## Add or edit scripts
 
-Edit the Bashly config and command files under `src/<script>/`. Put script-specific functions in its `lib/` subdirectory and common functions in `src/lib/`.
+Edit the Bashly config and command files under `src/<script>/`. Put script-specific functions in its `initialize.sh` and shared functions in `src/lib/`.
 
 To add a script, create a matching source directory with a `bashly.yml` and command file. Set `name` in `bashly.yml` to the desired output filename in `dist/`.
 
