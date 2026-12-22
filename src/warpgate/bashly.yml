@@ -1,0 +1,14 @@
+name: warpgate.sh
+help: Configure Warpgate SSH access for an existing Ubuntu sudo user.
+
+flags:
+  - long: --setup
+    help: Stage Warpgate SSH access (default).
+  - long: --status
+    help: Show recorded setup steps.
+  - long: --finalize-ssh
+    help: Remove temporary SSH access from a Warpgate session.
+
+args:
+  - name: ssh_connection
+    help: SSH connection details (defaults to SSH_CONNECTION).

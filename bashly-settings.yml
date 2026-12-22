@@ -1,0 +1,4 @@
+source_dir: src/bootstrap
+target_dir: dist
+extra_lib_dirs: src/lib
+strict: 'set +x; set -euo pipefail'

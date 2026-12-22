@@ -1,0 +1,14 @@
+name: bootstrap.sh
+help: Set up a newly provisioned Ubuntu server.
+
+flags:
+  - long: --setup
+    help: Run interactive bootstrap (default).
+  - long: --status
+    help: Show recorded bootstrap steps.
+  - long: --finalize-ssh
+    help: Remove temporary SSH access from a Warpgate session.
+
+args:
+  - name: ssh_connection
+    help: SSH connection details (defaults to SSH_CONNECTION).
