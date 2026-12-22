@@ -4,13 +4,18 @@ docker_on_host() {
 }
 
 docker_setup() (
+    header 'Docker setup'
     if ! command -v docker >/dev/null; then
-        header 'Install Docker Engine'
+        info 'Installing Docker Engine from the Ubuntu package repository…'
         apt-get update &&
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends docker.io ||
             fail 'Could not install Docker from the Ubuntu package repository.'
+        info 'Enabling and starting Docker…'
         systemctl enable --now docker.service || fail 'Could not enable and start Docker.'
+    else
+        info 'Docker is already installed.'
     fi
+    info 'Checking the local Docker daemon…'
     docker_on_host info >/dev/null || fail 'Docker is installed, but its local daemon is unavailable.'
     success 'Docker is ready.'
 )

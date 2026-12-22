@@ -142,13 +142,18 @@ docker_on_host() {
 }
 
 docker_setup() (
+    header 'Docker setup'
     if ! command -v docker >/dev/null; then
-        header 'Install Docker Engine'
+        info 'Installing Docker Engine from the Ubuntu package repository…'
         apt-get update &&
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends docker.io ||
             fail 'Could not install Docker from the Ubuntu package repository.'
+        info 'Enabling and starting Docker…'
         systemctl enable --now docker.service || fail 'Could not enable and start Docker.'
+    else
+        info 'Docker is already installed.'
     fi
+    info 'Checking the local Docker daemon…'
     docker_on_host info >/dev/null || fail 'Docker is installed, but its local daemon is unavailable.'
     success 'Docker is ready.'
 )
@@ -174,7 +179,12 @@ netbird_command() {
 }
 
 install_netbird() (
-    command -v netbird >/dev/null && exit 0
+    if command -v netbird >/dev/null; then
+        info 'NetBird is already installed.'
+        exit 0
+    fi
+
+    info 'Downloading the official NetBird installer…'
 
     local installer
     installer=$(mktemp) || fail 'Could not create a temporary NetBird installer.'
@@ -182,6 +192,7 @@ install_netbird() (
     curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
         https://pkgs.netbird.io/install.sh -o "$installer" ||
         fail 'Could not download the official NetBird installer.'
+    info 'Installing NetBird…'
     SKIP_UI_APP=true sh "$installer" || fail 'NetBird installation failed.'
     command -v netbird >/dev/null || fail 'The installer did not install the NetBird CLI.'
 )
@@ -276,6 +287,7 @@ restore_netbird_resolver() {
         return
     fi
 
+    info 'Checking the current resolver link…'
     target=$(netbird_resolver_target) || fail 'The current resolver is no longer managed by this script.'
     case $target in
         /run/systemd/resolve/stub-resolv.conf)
@@ -333,6 +345,7 @@ enroll_netbird() (
     printf '\n' >&3
     [[ -n $key ]] || fail 'The NetBird setup key cannot be empty.'
 
+    info 'Registering this server with Testpress NetBird…'
     # The file argument refers to an anonymous pipe. Keep the key out of argv and logs.
     netbird_command up "$@" --setup-key-file <(printf '%s\n' "$key") >/dev/null 2>&1 ||
         fail 'NetBird registration failed. Check the setup key and management server, then retry.'
@@ -343,6 +356,7 @@ verify_netbird_peer_dns() {
     shift
     (( $# > 0 )) || fail 'NetBird did not list any peers under netbird.selfhosted. Check peer access and rerun setup.'
     for peer in "$@"; do
+        info "Checking private DNS for $peer…"
         if timeout 8s resolvectl --cache=no --protocol=dns --interface="$interface" query "$peer" >/dev/null 2>&1; then
             success "Private DNS resolves $peer."
             return
@@ -360,6 +374,8 @@ netbird_setup() (
     local enrollment_marker=$state_dir/netbird-registered
     export LC_ALL=C
 
+    header 'NetBird setup'
+    info 'Checking systemd-resolved and existing public DNS…'
     command -v python3 >/dev/null || fail 'Python 3 is required to read NetBird status.'
     systemctl is-active --quiet systemd-resolved.service &&
         systemctl is-enabled --quiet systemd-resolved.service ||
@@ -379,10 +395,10 @@ netbird_setup() (
     timeout 10s getent ahosts "$public_domain" >/dev/null ||
         fail 'Public DNS must be working before NetBird setup.'
 
-    header 'NetBird setup'
     install_netbird || fail 'NetBird installation did not complete.'
     systemctl is-active --quiet netbird.service ||
         fail 'NetBird service is not running. Review its configuration before starting it.'
+    info 'Checking the local NetBird service and profile…'
     profile=$(netbird_profile_settings) || fail 'Could not verify the default NetBird service profile.'
     mapfile -t settings <<< "$profile"
     interface=${settings[1]}
@@ -442,10 +458,12 @@ netbird_setup() (
             fail 'A prior resolver backup exists. Run --rollback-dns before trying again.'
         cp -a -- /etc/resolv.conf "$state_dir/netbird-resolv.conf" || fail 'Could not save the original resolver link.'
         original_link_changed=1
+        info 'Switching to the systemd-resolved stub…'
         set_netbird_resolver_link /run/systemd/resolve/stub-resolv.conf || fail 'Could not select the resolver stub.'
     fi
 
     if [[ $owner == unowned ]]; then
+        info 'Assigning the NetBird profile to root…'
         netbird_command profile claim default --owner uid:0 >/dev/null ||
             fail 'Could not assign the unattended NetBird profile to root.'
     fi
@@ -455,15 +473,19 @@ netbird_setup() (
         NeedsLogin)
             connection_started=1
             enroll_netbird "${up_options[@]}" || exit 1
+            info 'NetBird enrollment completed.'
             touch -- "$enrollment_marker" || fail 'Could not record that this peer was enrolled.'
             ;;
         Idle)
             connection_started=1
+            info 'Reconnecting the existing NetBird profile…'
             netbird_command up "${up_options[@]}" >/dev/null 2>&1 ||
                 fail 'Could not reconnect the existing profile. No new setup key was requested.'
             ;;
+        Connected) info 'NetBird is already connected.' ;;
     esac
 
+    info 'Waiting for NetBird Management, Signal, and split DNS…'
     local attempt
     for ((attempt = 1; attempt <= 15; attempt++)); do
         status=$(netbird_status) || fail 'Lost contact with the NetBird daemon.'
@@ -472,6 +494,9 @@ netbird_setup() (
             [[ -z ${connection[2]} ]] || break
         elif (( $? == 2 )); then
             fail 'Expected only netbird.selfhosted on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
+        fi
+        if (( attempt == 5 || attempt == 10 )); then
+            info 'Still waiting for NetBird connectivity and split DNS…'
         fi
         sleep 2
     done
@@ -486,6 +511,7 @@ netbird_setup() (
         fail 'Expected only netbird.selfhosted on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
     [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||
         fail 'NetBird did not use the systemd-resolved stub.'
+    info 'Verifying public DNS, upstream resolvers, and default routes…'
     current_upstream=$(netbird_upstream_dns "$interface") || fail 'Could not recheck existing upstream DNS.'
     [[ $current_upstream == "$upstream" ]] || fail 'The upstream DNS configuration changed during setup.'
     timeout 10s resolvectl --cache=no --protocol=dns query "$public_domain" >/dev/null &&
@@ -532,6 +558,7 @@ node_exporter_setup() (
     local -a flags=(--path.rootfs=/host --web.listen-address=0.0.0.0:9100)
 
     header 'Node Exporter setup'
+    info 'Checking required tools and UFW…'
     command -v curl >/dev/null && command -v ss >/dev/null && command -v ufw >/dev/null ||
         fail 'Node Exporter setup requires curl, iproute2, and UFW.'
     status=$(LC_ALL=C ufw status) || fail 'Could not read the current UFW policy.'
@@ -545,6 +572,7 @@ node_exporter_setup() (
     fi
 
     docker_setup || fail 'Node Exporter requires a working local Docker daemon.'
+    info 'Checking for an existing Node Exporter container and port conflicts…'
     containers=$(docker_on_host container ls --all --no-trunc --filter "name=^/$name$" --format '{{.ID}}') ||
         fail 'Could not look up the Node Exporter container.'
     if [[ -n $containers ]]; then
@@ -568,29 +596,45 @@ node_exporter_setup() (
         [[ -z $listeners ]] || fail 'TCP port 9100 already has a listener. The existing service was left alone.'
     fi
 
+    info 'Checking the UFW rules for TCP 9100…'
     if ! node_exporter_firewall_ready "$source"; then
+        info "Backing up UFW and restricting remote TCP 9100 to $source…"
         backup_ufw before-node-exporter || fail 'Could not back up the current UFW policy.'
         # Put the deny in place before granting the monitoring server access.
         apply_ufw prepend deny in proto tcp from any to any port 9100 comment server-bootstrap-node-exporter-deny
         apply_ufw prepend allow in proto tcp from "$source" to any port 9100 comment server-bootstrap-node-exporter-allow
         node_exporter_firewall_ready "$source" ||
             fail 'Could not verify the Node Exporter rules are first in UFW. Review the numbered rules before retrying.'
+    else
+        info "UFW already restricts remote TCP 9100 to $source."
     fi
 
     if [[ -z $container_id ]]; then
+        if ! docker_on_host image inspect "$image" >/dev/null 2>&1; then
+            info "Pulling $image…"
+            docker_on_host pull "$image" || fail 'Could not pull the Node Exporter image.'
+        fi
+        info 'Starting the Node Exporter container…'
         docker_on_host run --detach --name "$name" --label "$label=node-exporter" \
             --network host --pid host --restart unless-stopped --read-only --cap-drop ALL \
             --security-opt no-new-privileges --volume /:/host:ro,rslave "$image" "${flags[@]}" >/dev/null ||
             fail "Could not start Node Exporter. Check docker logs $name for details."
     elif [[ $running != true ]]; then
+        info 'Starting the existing Node Exporter container…'
         docker_on_host start "$container_id" >/dev/null || fail "Could not start the existing $name container."
+    else
+        info 'Node Exporter is already running.'
     fi
 
+    info 'Waiting for Node Exporter metrics on port 9100…'
     for ((attempt = 1; attempt <= 10; attempt++)); do
         if metrics=$(curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:9100/metrics 2>/dev/null) &&
             grep -q '^node_exporter_build_info{' <<< "$metrics"; then
             success "Node Exporter is serving metrics. UFW allows remote TCP 9100 only from $source."
             return
+        fi
+        if (( attempt == 5 )); then
+            info 'Node Exporter has not served metrics yet. Retrying…'
         fi
         sleep 1
     done

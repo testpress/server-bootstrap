@@ -22,6 +22,7 @@ node_exporter_setup() (
     local -a flags=(--path.rootfs=/host --web.listen-address=0.0.0.0:9100)
 
     header 'Node Exporter setup'
+    info 'Checking required tools and UFW…'
     command -v curl >/dev/null && command -v ss >/dev/null && command -v ufw >/dev/null ||
         fail 'Node Exporter setup requires curl, iproute2, and UFW.'
     status=$(LC_ALL=C ufw status) || fail 'Could not read the current UFW policy.'
@@ -35,6 +36,7 @@ node_exporter_setup() (
     fi
 
     docker_setup || fail 'Node Exporter requires a working local Docker daemon.'
+    info 'Checking for an existing Node Exporter container and port conflicts…'
     containers=$(docker_on_host container ls --all --no-trunc --filter "name=^/$name$" --format '{{.ID}}') ||
         fail 'Could not look up the Node Exporter container.'
     if [[ -n $containers ]]; then
@@ -58,29 +60,45 @@ node_exporter_setup() (
         [[ -z $listeners ]] || fail 'TCP port 9100 already has a listener. The existing service was left alone.'
     fi
 
+    info 'Checking the UFW rules for TCP 9100…'
     if ! node_exporter_firewall_ready "$source"; then
+        info "Backing up UFW and restricting remote TCP 9100 to $source…"
         backup_ufw before-node-exporter || fail 'Could not back up the current UFW policy.'
         # Put the deny in place before granting the monitoring server access.
         apply_ufw prepend deny in proto tcp from any to any port 9100 comment server-bootstrap-node-exporter-deny
         apply_ufw prepend allow in proto tcp from "$source" to any port 9100 comment server-bootstrap-node-exporter-allow
         node_exporter_firewall_ready "$source" ||
             fail 'Could not verify the Node Exporter rules are first in UFW. Review the numbered rules before retrying.'
+    else
+        info "UFW already restricts remote TCP 9100 to $source."
     fi
 
     if [[ -z $container_id ]]; then
+        if ! docker_on_host image inspect "$image" >/dev/null 2>&1; then
+            info "Pulling $image…"
+            docker_on_host pull "$image" || fail 'Could not pull the Node Exporter image.'
+        fi
+        info 'Starting the Node Exporter container…'
         docker_on_host run --detach --name "$name" --label "$label=node-exporter" \
             --network host --pid host --restart unless-stopped --read-only --cap-drop ALL \
             --security-opt no-new-privileges --volume /:/host:ro,rslave "$image" "${flags[@]}" >/dev/null ||
             fail "Could not start Node Exporter. Check docker logs $name for details."
     elif [[ $running != true ]]; then
+        info 'Starting the existing Node Exporter container…'
         docker_on_host start "$container_id" >/dev/null || fail "Could not start the existing $name container."
+    else
+        info 'Node Exporter is already running.'
     fi
 
+    info 'Waiting for Node Exporter metrics on port 9100…'
     for ((attempt = 1; attempt <= 10; attempt++)); do
         if metrics=$(curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:9100/metrics 2>/dev/null) &&
             grep -q '^node_exporter_build_info{' <<< "$metrics"; then
             success "Node Exporter is serving metrics. UFW allows remote TCP 9100 only from $source."
             return
+        fi
+        if (( attempt == 5 )); then
+            info 'Node Exporter has not served metrics yet. Retrying…'
         fi
         sleep 1
     done
