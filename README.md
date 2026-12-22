@@ -26,14 +26,16 @@ To add a script, create a matching source directory with a `bashly.yml` and comm
 
 ## Generate
 
-Run from the repository root:
+From the repository root, run the command for the script you edited:
 
 ```bash
-alias bashly='docker run --rm -it --user $(id -u):$(id -g) --volume "$PWD:/app" dannyben/bashly'
+# src/bootstrap → dist/bootstrap.sh
+docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
+    -e BASHLY_SOURCE_DIR=src/bootstrap dannyben/bashly generate --env production
 
-bashly generate --env production
+# src/warpgate → dist/warpgate.sh
 docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
     -e BASHLY_SOURCE_DIR=src/warpgate dannyben/bashly generate --env production
 ```
 
-For a new script, set `BASHLY_SOURCE_DIR` to its source directory. Bashly writes to `dist/`. Regenerate both scripts after editing common functions and commit the generated files with the sources.
+If you edited `src/lib/`, run both commands. For a new script, use its source directory as `BASHLY_SOURCE_DIR`. Commit the generated files with the source changes.
