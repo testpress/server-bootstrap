@@ -272,6 +272,14 @@ netbird_resolver_target() {
     [[ -L /etc/resolv.conf ]] && readlink -f /etc/resolv.conf
 }
 
+netbird_stub_listening() {
+    # Read all socket rows so finding the stub does not break the pipe.
+    ss -Hlnu 'sport = :53' | awk '
+        NF >= 2 && ($(NF - 1) == "127.0.0.53:53" || $(NF - 1) == "127.0.0.53%lo:53") { found = 1 }
+        END { exit !found }
+    '
+}
+
 set_netbird_resolver_link() (
     local target=$1 directory
     directory=$(mktemp -d /etc/.server-bootstrap-dns.XXXXXX) || exit 1
@@ -389,8 +397,7 @@ netbird_setup() (
         /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf) ;;
         *) fail 'The host uses a different resolver. Migrate its upstream DNS to systemd-resolved before running setup.' ;;
     esac
-    [[ -r /run/systemd/resolve/stub-resolv.conf ]] &&
-        ss -Hlnu 'sport = :53' | grep -E '127\.0\.0\.53:53[[:space:]]' >/dev/null ||
+    [[ -r /run/systemd/resolve/stub-resolv.conf ]] && netbird_stub_listening ||
         fail 'The systemd-resolved DNS stub is not listening.'
     timeout 10s getent ahosts "$public_domain" >/dev/null ||
         fail 'Public DNS must be working before NetBird setup.'
@@ -725,7 +732,7 @@ run_with_sudo() {
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
         if [[ $entry == bootstrap && $mode == --setup ]]; then
             declare -f netbird_command install_netbird netbird_profile_settings netbird_status \
-                netbird_resolver_target set_netbird_resolver_link restore_netbird_resolver \
+                netbird_resolver_target netbird_stub_listening set_netbird_resolver_link restore_netbird_resolver \
                 netbird_upstream_dns netbird_default_routes netbird_dns_is_scoped enroll_netbird \
                 verify_netbird_peer_dns netbird_setup \
                 docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup
