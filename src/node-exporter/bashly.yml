@@ -1,0 +1,2 @@
+name: node-exporter.sh
+help: Set up Node Exporter for the Testpress monitoring server.

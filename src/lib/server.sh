@@ -54,7 +54,8 @@ run_with_sudo() {
             declare -f netbird_command install_netbird netbird_profile_settings netbird_status \
                 netbird_resolver_target set_netbird_resolver_link restore_netbird_resolver \
                 netbird_upstream_dns netbird_default_routes netbird_dns_is_scoped enroll_netbird \
-                verify_netbird_peer_dns netbird_setup
+                verify_netbird_peer_dns netbird_setup \
+                docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup
         fi
         printf '%s "$@"\n' "$entry"
     } | sudo bash -s -- "$mode" "$connection"

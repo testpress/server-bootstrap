@@ -52,24 +52,25 @@ setup_ubuntu_user() {
     success 'The ubuntu account is configured with sudo access.'
 }
 
-offer_netbird_setup() {
-    local answer
-    printf '\nSet up Testpress NetBird on this server? [y/N] ' >&3
+offer_setup() {
+    local prompt=$1 answer
+    shift
+    printf '\n%s [y/N] ' "$prompt" >&3
     if IFS= read -r answer <&3; then
         case ${answer,,} in
-            y|yes) netbird_setup || return "$?" ;;
+            y|yes) "$@" || return "$?" ;;
         esac
     fi
     return 0
 }
 
 bootstrap() {
-    local mode=$1 connection=$2 netbird_result=0
+    local mode=$1 connection=$2 optional_result=0
     local -a setup_connection
     if (( EUID != 0 )); then
         case $mode in
             --setup)
-                run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_netbird_setup
+                run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_setup
                 return
                 ;;
             --finalize-ssh)
@@ -100,12 +101,16 @@ bootstrap() {
                 record_step ubuntu-sudo-and-password-configured
                 stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
             fi
-            offer_netbird_setup || netbird_result=$?
-            if (( netbird_result )); then
+            if ! offer_setup 'Set up Testpress NetBird on this server?' netbird_setup; then
+                optional_result=1
                 warn 'NetBird setup did not complete. Resume later with dist/netbird.sh.'
             fi
+            if ! offer_setup 'Set up Node Exporter for Testpress monitoring?' node_exporter_setup; then
+                optional_result=1
+                warn 'Node Exporter setup did not complete. Resume later with dist/node-exporter.sh.'
+            fi
             print_warpgate_setup '[4/5] Create the Warpgate SSH target' dist/bootstrap.sh
-            return "$netbird_result"
+            return "$optional_result"
             ;;
         *) fail 'Run without arguments for setup, or use --status or --finalize-ssh.' ;;
     esac

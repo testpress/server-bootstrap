@@ -1,0 +1,3 @@
+require_root
+lock_bootstrap
+node_exporter_setup

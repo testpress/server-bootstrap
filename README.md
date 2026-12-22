@@ -6,45 +6,20 @@
 | --- | --- |
 | Bootstrap a new Ubuntu server with hostname, account, and Warpgate setup | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/bootstrap.sh \| bash` |
 | Set up Warpgate on a server with an existing `ubuntu` sudo account | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/warpgate.sh \| bash` |
-| Show recorded Warpgate setup steps from a local checkout | `sudo bash dist/warpgate.sh --status` |
-| Finalize Warpgate access | Run the `--finalize-ssh` command printed by setup from the new Warpgate session. |
+| Install Docker separately | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/docker.sh \| sudo bash` |
+| Set up Node Exporter separately, installing Docker if needed | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/node-exporter.sh \| sudo bash` |
 | Set up NetBird separately | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/netbird.sh \| sudo bash` |
 | Restore the resolver link saved by NetBird setup from a local checkout | `sudo bash dist/netbird.sh --rollback-dns` |
 
 For Warpgate setup, start from the provisioning console or an unrecorded IPv4 SSH session. Use Ubuntu with no existing UFW policy. If UFW is installed, it must have `IPV6=yes` in `/etc/default/ufw`. Keep the original session open until finalization succeeds. Warpgate may record sudo password input.
 
-## NetBird
+## Node Exporter
 
-New-server bootstrap offers NetBird setup after staging Warpgate.
+Bootstrap offers Node Exporter after Warpgate. Standalone setup requires active, boot-enabled UFW with IPv6 support. It backs up the current rules and puts the allow for `65.21.236.56` and the deny for all other remote TCP 9100 traffic ahead of existing UFW rules. The container uses host networking with no Docker port publishing.
 
-Run on Ubuntu with an active, boot-enabled `systemd-resolved` (systemd 248 or later), existing upstream DNS, and its stub or uplink symlink at `/etc/resolv.conf`. For a custom resolver or an existing NetBird connection with different settings, review the host configuration before running setup.
+The Docker script installs Ubuntu’s `docker.io` package on hosts without Docker and uses the existing local Docker daemon otherwise. Node Exporter calls the same installer when needed.
 
-Use a one-time setup key for a peer group with **managed DNS, only the `netbird.selfhosted` zone, and no primary nameserver**. NetBird applies split DNS natively through systemd-resolved. Keep that policy in place for these servers. The script verifies the DNS scope, default routes, upstreams, both control-plane connections, and an accessible peer name. It discovers peers from NetBird status and tries up to five names, starting with connected peers.
-
-The script disables NetBird firewall management to preserve the host firewall. In this mode the host firewall must enforce any required traffic restrictions on the NetBird interface. Use an unrecorded terminal to enter a new setup key.
-
-Resolver rollback restores the previous link if setup switched it to the stub. For persistent rollback of NetBird’s native DNS scope, disable DNS management for the peer in NetBird. A failed verification can disconnect a session started by setup and suspend its boot startup until the next successful run.
-
-### Test public DNS with NetBird stopped
-
-Use a non-production server and connect through its console or direct SSH. Replace the example peer with a name the server can resolve.
-
-```bash
-resolvectl --cache=no query example.com
-resolvectl --cache=no query peer.netbird.selfhosted
-
-(
-    trap 'sudo systemctl start netbird.service' EXIT
-    sudo systemctl stop netbird.service &&
-        resolvectl --cache=no query example.com &&
-        getent ahosts example.com
-)
-
-sudo netbird status
-resolvectl --cache=no query peer.netbird.selfhosted
-```
-
-Public DNS should work while the agent is stopped. After it starts, wait for Management and Signal to reconnect and check private DNS again.
+From the monitoring server, check `curl --noproxy '*' --fail --max-time 5 http://<server-ip>:9100/metrics`. The request should return Node Exporter metrics. From a different remote address, the connection should fail.
 
 ## Add or edit scripts
 
@@ -54,20 +29,16 @@ To add a script, create a matching source directory with a `bashly.yml` and comm
 
 ## Generate
 
-From the repository root, run the command for the script you edited:
+From the repository root, regenerate all scripts:
 
 ```bash
-# src/bootstrap → dist/bootstrap.sh
-docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
-    -e BASHLY_SOURCE_DIR=src/bootstrap dannyben/bashly generate --env production
-
-# src/warpgate → dist/warpgate.sh
-docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
-    -e BASHLY_SOURCE_DIR=src/warpgate dannyben/bashly generate --env production
-
-# src/netbird → dist/netbird.sh
-docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
-    -e BASHLY_SOURCE_DIR=src/netbird dannyben/bashly generate --env production
+(
+    set -e
+    for source in bootstrap warpgate netbird docker node-exporter; do
+        docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
+            -e "BASHLY_SOURCE_DIR=src/$source" dannyben/bashly generate --env production
+    done
+)
 ```
 
-If you edited `src/lib/`, run all three commands. For a new script, use its source directory as `BASHLY_SOURCE_DIR`. Commit the generated files with the source changes.
+Each source directory generates its matching script in `dist/`. To build one script, use just that source name in the loop. Commit the generated files with the source changes.
