@@ -215,7 +215,7 @@ bootstrap() {
                 mapfile -t pending < "$state_dir/pending"
                 ssh_port=${pending[2]:-22}
             fi
-            if ! security_audit text "$ssh_port"; then
+            if ! security_audit text "$ssh_port" 0; then
                 warn 'One or more security audit checks reported an error. Review the output above.'
             fi
             local hardening_ran=0
@@ -223,7 +223,7 @@ bootstrap() {
                 warn 'Hardening did not complete. Run dist/bootstrap.sh --harden later to retry.'
             elif (( hardening_ran )); then
                 info 'Re-running security audit after hardening…'
-                if ! security_audit text "$ssh_port"; then
+                if ! security_audit text "$ssh_port" 0; then
                     warn 'One or more security audit checks reported an error. Review the output above.'
                 fi
             fi

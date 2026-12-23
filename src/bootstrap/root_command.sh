@@ -9,7 +9,7 @@ case $mode in
         harden_ssh
         lynis_remediation || harden_status=$?
         info 'Re-running security audit after hardening…'
-        security_audit text "$harden_ssh_port" || harden_status=1
+        security_audit text "$harden_ssh_port" 0 || harden_status=1
         return "$harden_status"
         ;;
     *) bootstrap "$mode" "${args[ssh_connection]-${SSH_CONNECTION:-}}" ;;

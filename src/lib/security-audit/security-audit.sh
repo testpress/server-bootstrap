@@ -206,7 +206,7 @@ audit_testpress_firewall() {
 }
 
 security_audit() (
-    local format=$1 port=$2 report_dir=/var/log/server-bootstrap-audit failed=0
+    local format=$1 port=$2 show_harden_hint=${3:-1} report_dir=/var/log/server-bootstrap-audit failed=0
     local pass_count=0 warn_count=0 missing_count=0 error_count=0
     local lynis_missing=0 lynis_report_file=
     require_root
@@ -237,7 +237,7 @@ security_audit() (
             printf '  • Lynis did not run because it is not installed.\n'
             printf '    Install it with: sudo apt-get install -y lynis\n'
             printf '    Then re-run:     sudo dist/security-audit.sh\n'
-        elif (( warn_count > 0 )); then
+        elif (( warn_count > 0 && show_harden_hint )); then
             printf '\nHarden (checks SSH allow rules and mapped Lynis fixes; unmapped findings stay advisory):\n'
             printf '  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/bootstrap.sh | sudo bash -s -- --harden\n'
         fi

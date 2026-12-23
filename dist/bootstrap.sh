@@ -19,7 +19,7 @@ root_command() {
           harden_ssh
           lynis_remediation || harden_status=$?
           info 'Re-running security audit after hardening…'
-          security_audit text "$harden_ssh_port" || harden_status=1
+          security_audit text "$harden_ssh_port" 0 || harden_status=1
           return "$harden_status"
           ;;
       *) bootstrap "$mode" "${args[ssh_connection]-${SSH_CONNECTION:-}}" ;;
@@ -1973,7 +1973,7 @@ audit_testpress_firewall() {
 }
 
 security_audit() (
-    local format=$1 port=$2 report_dir=/var/log/server-bootstrap-audit failed=0
+    local format=$1 port=$2 show_harden_hint=${3:-1} report_dir=/var/log/server-bootstrap-audit failed=0
     local pass_count=0 warn_count=0 missing_count=0 error_count=0
     local lynis_missing=0 lynis_report_file=
     require_root
@@ -2004,7 +2004,7 @@ security_audit() (
             printf '  • Lynis did not run because it is not installed.\n'
             printf '    Install it with: sudo apt-get install -y lynis\n'
             printf '    Then re-run:     sudo dist/security-audit.sh\n'
-        elif (( warn_count > 0 )); then
+        elif (( warn_count > 0 && show_harden_hint )); then
             printf '\nHarden (checks SSH allow rules and mapped Lynis fixes; unmapped findings stay advisory):\n'
             printf '  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/bootstrap.sh | sudo bash -s -- --harden\n'
         fi
@@ -2332,7 +2332,7 @@ initialize() {
                   mapfile -t pending < "$state_dir/pending"
                   ssh_port=${pending[2]:-22}
               fi
-              if ! security_audit text "$ssh_port"; then
+              if ! security_audit text "$ssh_port" 0; then
                   warn 'One or more security audit checks reported an error. Review the output above.'
               fi
               local hardening_ran=0
@@ -2340,7 +2340,7 @@ initialize() {
                   warn 'Hardening did not complete. Run dist/bootstrap.sh --harden later to retry.'
               elif (( hardening_ran )); then
                   info 'Re-running security audit after hardening…'
-                  if ! security_audit text "$ssh_port"; then
+                  if ! security_audit text "$ssh_port" 0; then
                       warn 'One or more security audit checks reported an error. Review the output above.'
                   fi
               fi
