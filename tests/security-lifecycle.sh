@@ -63,6 +63,7 @@ show_rule() {
 ufw() {
     case "$*" in
         'status numbered') show_rule ;;
+        'status verbose') printf 'Default: deny (incoming), allow (outgoing), disabled (routed)\n' ;;
         *) return 99 ;;
     esac
 }
@@ -77,7 +78,9 @@ if (open_terminal; SUDO_USER=ubuntu finalize_ssh "$warpgate_source 50100 10.0.0.
 
 printf 'y\n' > "$state_dir/input"
 rule_comment=existing-rule
-(open_terminal; SUDO_USER=ubuntu finalize_ssh "$warpgate_source 50100 10.0.0.2 22") >/dev/null
+output=$(open_terminal; SUDO_USER=ubuntu finalize_ssh "$warpgate_source 50100 10.0.0.2 22")
+grep -Fq 'Default: deny (incoming)' <<< "$output"
+grep -Fq 'All other incoming traffic is denied' <<< "$output"
 [[ ! -s $state_dir/changes && -f $state_dir/completed ]]
 
 mv -- "$state_dir/completed" "$state_dir/pending"

@@ -1603,7 +1603,9 @@ finalize_ssh() {
     record_step ssh-finalized
     success 'SSH firewall finalization complete.'
     header 'Final firewall rules'
+    LC_ALL=C ufw status verbose 2>/dev/null | awk '/^Default:/ { print; print ""; exit }' || true
     LC_ALL=C ufw status numbered
+    printf '\nAll other incoming traffic is denied by the default incoming policy.\n'
 }
 
 parse_requirements() {
