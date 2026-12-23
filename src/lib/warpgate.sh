@@ -144,25 +144,77 @@ require_pristine_ufw() {
 
 stage_ssh() {
     local setup_source=$1 target=$2 port=$3
-    local source
-    local -a sources
+    local source item proto svc_port
+    local -a sources service_rules=() planned=()
     header "${4:-Warpgate and firewall}" >&3
 
     printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
     [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
     require_pristine_ufw
+    show_listener_inventory
+
     read_ssh_sources sources
-    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
-    printf 'Allow TCP %s from Warpgate (%s).\n' "$port" "$warpgate_source" >&3
+    read_service_allow_rules service_rules
+
+    planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
     for source in "${sources[@]}"; do
         [[ $source != "$warpgate_source" ]] || continue
-        printf 'Allow TCP %s permanently from %s.\n' "$port" "$source" >&3
+        planned+=("tcp|$port|$source|server-bootstrap-ssh-allow|permanent|Additional SSH source")
     done
+    local temp_setup_source=
     if [[ -n $setup_source && $setup_source != "$warpgate_source" && " ${sources[*]} " != *" $setup_source "* ]]; then
-        printf 'Allow TCP %s temporarily from %s.\n' "$port" "$setup_source" >&3
-    else
-        setup_source=
+        temp_setup_source=$setup_source
+        planned+=("tcp|$port|$setup_source|server-bootstrap-temporary|temporary|Current setup SSH source (remove with --finalize-ssh)")
     fi
+    for item in "${service_rules[@]}"; do
+        IFS='|' read -r proto svc_port source <<< "$item"
+        planned+=("$proto|$svc_port|$source|server-bootstrap-service|permanent|Selected service")
+    done
+
+    # Keep the first rule when SSH and service selections overlap.
+    local -a deduped=()
+    local -A seen_rule=()
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        local key="$proto|$svc_port|$source"
+        if [[ -n ${seen_rule[$key]:-} ]]; then
+            continue
+        fi
+        seen_rule[$key]=1
+        deduped+=("$item")
+    done
+    planned=("${deduped[@]}")
+
+    local -A has_any=() has_specific=()
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        if [[ $source == 0.0.0.0/0 ]]; then
+            has_any["$proto|$svc_port"]=1
+        else
+            has_specific["$proto|$svc_port"]=1
+        fi
+    done
+    for item in "${!has_any[@]}"; do
+        if [[ -n ${has_specific[$item]:-} ]]; then
+            warn "Unrestricted and specific sources were both selected for ${item//|//}; UFW applies broader rules first."
+        fi
+    done
+
+    header 'Planned firewall changes' >&3
+    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
+    printf 'No firewall changes will be applied until you confirm.\n' >&3
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
+            printf 'Allow %s %s from any (unrestricted) [%s] (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
+            printf '  Unrestricted access is explicitly requested for %s/%s.\n' "${proto^^}" "$svc_port" >&3
+        else
+            printf 'Allow %s %s from %s (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
+        fi
+    done
+    printf 'Existing UFW guardrails preserved: active/configured UFW or standalone nftables will be refused.\n' >&3
+    printf 'Docker note: Docker-published ports can bypass UFW; review published ports separately.\n' >&3
+    printf 'Keep this admin session open, verify a fresh Warpgate login, then verify selected services from intended source networks before finalizing.\n' >&3
     confirm_firewall_plan before-setup || fail 'Firewall changes declined.'
 
     command -v ufw >/dev/null || apt-get install -y ufw
@@ -173,16 +225,12 @@ stage_ssh() {
     backup_ufw before-setup
     apply_ufw default deny incoming
     apply_ufw default allow outgoing
-    apply_ufw allow from "$warpgate_source" to any port "$port" proto tcp comment server-bootstrap-warpgate
-    for source in "${sources[@]}"; do
-        [[ $source != "$warpgate_source" ]] || continue
-        apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        apply_ufw allow from "$source" to any port "$svc_port" proto "$proto" comment "$comment"
     done
-    if [[ -n $setup_source ]]; then
-        apply_ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
-    fi
     apply_ufw --force enable
-    printf '%s\n' "$warpgate_source" "$setup_source" "$port" "$target" > "$state_dir/pending"
+    printf '%s\n' "$warpgate_source" "$temp_setup_source" "$port" "$target" > "$state_dir/pending"
     record_step ufw-staged
 }
 

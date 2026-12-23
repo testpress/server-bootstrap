@@ -985,7 +985,8 @@ run_with_sudo() {
         declare -p state_dir warpgate_source warpgate_key
         declare -f fail open_terminal colors_enabled paint inline_bold print_in_color cyan_bold \
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
-            read_setup_connection read_ssh_sources confirm_firewall_plan require_ufw_ownership \
+            read_setup_connection normalize_source_list read_ssh_sources show_listener_inventory \
+            read_service_allow_rules confirm_firewall_plan require_ufw_ownership ufw_has_ssh_allow harden_ssh \
             enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
         if [[ $entry == bootstrap && $mode == --setup ]]; then
@@ -1018,29 +1019,41 @@ setup_mode() {
 warpgate_source=46.62.209.94
 warpgate_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
 
+normalize_source_list() {
+    python3 - "$1" "$2" <<'PY'
+import ipaddress, sys
+allow_any = sys.argv[1] == 'allow-any'
+allow_all = False
+sources = {}
+for value in sys.argv[2].split():
+    if allow_any and value.lower() in {'any', 'all', '0.0.0.0/0', '::/0'}:
+        allow_all = True
+        continue
+    try:
+        if '%' in value:
+            raise ValueError()
+        network = ipaddress.ip_network(value)
+        if not allow_any and network.prefixlen == 0:
+            raise ValueError()
+        source = network.network_address if network.prefixlen == network.max_prefixlen else network
+        sources[str(source)] = None
+    except ValueError:
+        sys.exit(f'Invalid source: {value}')
+if allow_all:
+    print('0.0.0.0/0 ::/0')
+else:
+    print(' '.join(sources))
+PY
+}
+
 read_ssh_sources() {
     local -n result=$1
     local line
     printf 'Additional permanent SSH source IPs or CIDRs (space-separated, Enter for none): ' >&3
     IFS= read -r line <&3 || fail 'Could not read SSH sources.'
-    line=$(python3 -c '
-import ipaddress
-import sys
-
-sources = {}
-for value in sys.argv[1].split():
-    try:
-        if "%" in value:
-            raise ValueError()
-        network = ipaddress.ip_network(value)
-        if network.prefixlen == 0:
-            raise ValueError()
-        source = network.network_address if network.prefixlen == network.max_prefixlen else network
-        sources[str(source)] = None
-    except ValueError:
-        sys.exit(f"Invalid SSH source: {value}")
-print(" ".join(sources))
-' "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
+    if [[ -n ${line//[[:space:]]/} ]]; then
+        line=$(normalize_source_list no-any "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
+    fi
     read -r -a result <<< "$line"
 }
 
@@ -1049,6 +1062,103 @@ confirm_firewall_plan() {
     printf 'A UFW backup will be saved under %s/ufw-%s-*.\n' "$state_dir" "$phase" >&3
     printf 'Apply the firewall changes shown above? [y/N] ' >&3
     IFS= read -r answer <&3 && [[ ${answer,,} == y || ${answer,,} == yes ]]
+}
+
+show_listener_inventory() {
+    local proto flags
+    header 'Current network listeners' >&3
+    if command -v ss >/dev/null; then
+        for proto in tcp udp; do
+            flags='-H -lntp'
+            [[ $proto == udp ]] && flags='-H -lnup'
+            printf '%s listeners:\n' "${proto^^}" >&3
+            ss $flags 2>/dev/null | awk -v proto="$proto" '
+                /^[[:space:]]*(State|Netid)/ { next }
+                NF >= 5 {
+                    proc="-"
+                    if (match($0, /users:\(\("[^"]+"/)) {
+                        proc=substr($0, RSTART+9, RLENGTH-10)
+                    }
+                    local=$4
+                    sub(/%[^:]*/, "", local)
+                    pos=match(local, /:[0-9]+$/)
+                    if (pos == 0) next
+                    addr=substr(local, 1, pos-1)
+                    port=substr(local, pos+1)
+                    gsub(/^\[|\]$/, "", addr)
+                    scope="specific"
+                    if (addr == "0.0.0.0" || addr == "::" || addr == "*") scope="all-interfaces"
+                    else if (addr ~ /^127\./ || addr == "::1") scope="loopback"
+                    printf "  %-5s %-6s %-25s %-14s %s\n", proto, port, local, scope, proc
+                }' >&3 || true
+        done
+    else
+        printf '  (ss not available)\n' >&3
+    fi
+    printf '\nDocker-published ports (Docker can bypass UFW for published ports):\n' >&3
+    if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+        docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' '
+            NF==2 && $2 != "" {
+                n=split($2, parts, ", ")
+                for(i=1;i<=n;i++) {
+                    p=parts[i]
+                    if (index(p, "->") == 0) continue
+                    split(p, sides, "->")
+                    proto=sides[2]
+                    sub(/\//, " ", proto)
+                    split(proto, pp, " ")
+                    bind=sides[1]
+                    sub(/:([0-9]+)$/, "", bind)
+                    if (bind == "") bind="0.0.0.0"
+                    printf "  %-5s %-6s %-25s %s\n", pp[2], pp[1], bind, $1
+                }
+            }' >&3 || true
+    else
+        printf '  (none detected / Docker unavailable)\n' >&3
+    fi
+    printf 'Note: loopback-only listeners are not externally reachable. Services bound to all interfaces/specific external addresses may need explicit allow rules.\n' >&3
+}
+
+read_service_allow_rules() {
+    local -n rules_ref=$1
+    local selection token proto port source_spec normalized source item
+    rules_ref=()
+    printf 'Services/ports to keep reachable (port/proto, e.g. 8080/tcp or 53/udp; comma/space-separated; Enter for none): ' >&3
+    IFS= read -r selection <&3 || fail 'Could not read service selection.'
+    [[ -z ${selection//[[:space:]]/} ]] && return 0
+    selection=${selection//,/ }
+    for token in $selection; do
+        proto=tcp
+        port=$token
+        if [[ $token == */* ]]; then
+            if [[ ${token%%/*} =~ ^[0-9]+$ ]]; then
+                port=${token%%/*}
+                proto=${token#*/}
+            else
+                proto=${token%%/*}
+                port=${token#*/}
+            fi
+        fi
+        proto=${proto,,}
+        [[ $proto == tcp || $proto == udp ]] || fail "Invalid protocol in selection: $token"
+        valid_port "$port" || fail "Invalid port in selection: $token"
+        printf 'Allowed source IPs/CIDRs for %s/%s (space-separated, or "any" for unrestricted access; Enter cancels): ' "$proto" "$port" >&3
+        IFS= read -r source_spec <&3 || fail 'Could not read allowed sources.'
+        [[ -n ${source_spec//[[:space:]]/} ]] || fail "No sources specified for ${proto}/${port}."
+        normalized=$(normalize_source_list allow-any "$source_spec") || fail "Invalid source for ${proto}/${port}. Use IP/CIDR or \"any\"."
+        for source in $normalized; do
+            rules_ref+=("$proto|$port|$source")
+        done
+    done
+    local -A seen=()
+    local -a deduped=()
+    for item in "${rules_ref[@]}"; do
+        if [[ -z ${seen[$item]:-} ]]; then
+            seen[$item]=1
+            deduped+=("$item")
+        fi
+    done
+    rules_ref=("${deduped[@]}")
 }
 
 require_ufw_ownership() {
@@ -1252,25 +1362,77 @@ require_pristine_ufw() {
 
 stage_ssh() {
     local setup_source=$1 target=$2 port=$3
-    local source
-    local -a sources
+    local source item proto svc_port
+    local -a sources service_rules=() planned=()
     header "${4:-Warpgate and firewall}" >&3
 
     printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
     [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
     require_pristine_ufw
+    show_listener_inventory
+
     read_ssh_sources sources
-    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
-    printf 'Allow TCP %s from Warpgate (%s).\n' "$port" "$warpgate_source" >&3
+    read_service_allow_rules service_rules
+
+    planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
     for source in "${sources[@]}"; do
         [[ $source != "$warpgate_source" ]] || continue
-        printf 'Allow TCP %s permanently from %s.\n' "$port" "$source" >&3
+        planned+=("tcp|$port|$source|server-bootstrap-ssh-allow|permanent|Additional SSH source")
     done
+    local temp_setup_source=
     if [[ -n $setup_source && $setup_source != "$warpgate_source" && " ${sources[*]} " != *" $setup_source "* ]]; then
-        printf 'Allow TCP %s temporarily from %s.\n' "$port" "$setup_source" >&3
-    else
-        setup_source=
+        temp_setup_source=$setup_source
+        planned+=("tcp|$port|$setup_source|server-bootstrap-temporary|temporary|Current setup SSH source (remove with --finalize-ssh)")
     fi
+    for item in "${service_rules[@]}"; do
+        IFS='|' read -r proto svc_port source <<< "$item"
+        planned+=("$proto|$svc_port|$source|server-bootstrap-service|permanent|Selected service")
+    done
+
+    # Keep the first rule when SSH and service selections overlap.
+    local -a deduped=()
+    local -A seen_rule=()
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        local key="$proto|$svc_port|$source"
+        if [[ -n ${seen_rule[$key]:-} ]]; then
+            continue
+        fi
+        seen_rule[$key]=1
+        deduped+=("$item")
+    done
+    planned=("${deduped[@]}")
+
+    local -A has_any=() has_specific=()
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        if [[ $source == 0.0.0.0/0 ]]; then
+            has_any["$proto|$svc_port"]=1
+        else
+            has_specific["$proto|$svc_port"]=1
+        fi
+    done
+    for item in "${!has_any[@]}"; do
+        if [[ -n ${has_specific[$item]:-} ]]; then
+            warn "Unrestricted and specific sources were both selected for ${item//|//}; UFW applies broader rules first."
+        fi
+    done
+
+    header 'Planned firewall changes' >&3
+    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
+    printf 'No firewall changes will be applied until you confirm.\n' >&3
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
+            printf 'Allow %s %s from any (unrestricted) [%s] (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
+            printf '  Unrestricted access is explicitly requested for %s/%s.\n' "${proto^^}" "$svc_port" >&3
+        else
+            printf 'Allow %s %s from %s (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
+        fi
+    done
+    printf 'Existing UFW guardrails preserved: active/configured UFW or standalone nftables will be refused.\n' >&3
+    printf 'Docker note: Docker-published ports can bypass UFW; review published ports separately.\n' >&3
+    printf 'Keep this admin session open, verify a fresh Warpgate login, then verify selected services from intended source networks before finalizing.\n' >&3
     confirm_firewall_plan before-setup || fail 'Firewall changes declined.'
 
     command -v ufw >/dev/null || apt-get install -y ufw
@@ -1281,16 +1443,12 @@ stage_ssh() {
     backup_ufw before-setup
     apply_ufw default deny incoming
     apply_ufw default allow outgoing
-    apply_ufw allow from "$warpgate_source" to any port "$port" proto tcp comment server-bootstrap-warpgate
-    for source in "${sources[@]}"; do
-        [[ $source != "$warpgate_source" ]] || continue
-        apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        apply_ufw allow from "$source" to any port "$svc_port" proto "$proto" comment "$comment"
     done
-    if [[ -n $setup_source ]]; then
-        apply_ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
-    fi
     apply_ufw --force enable
-    printf '%s\n' "$warpgate_source" "$setup_source" "$port" "$target" > "$state_dir/pending"
+    printf '%s\n' "$warpgate_source" "$temp_setup_source" "$port" "$target" > "$state_dir/pending"
     record_step ufw-staged
 }
 

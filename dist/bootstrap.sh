@@ -16,6 +16,7 @@ root_command() {
           require_root
           lock_bootstrap
           harden_ssh
+          lynis_remediation
           ;;
       *) bootstrap "$mode" "${args[ssh_connection]-${SSH_CONNECTION:-}}" ;;
   esac
@@ -40,7 +41,7 @@ bootstrap.sh_usage() {
     printf "%s\n" "Options:"
 
     printf "  %s\n" "--setup"
-    printf "    Run interactive bootstrap (default).\n"
+    printf "    Interactive onboarding: preserves existing users/passwords/SSH keys; asks\n    whether to create ubuntu (default no); lists TCP/UDP listeners and\n    Docker-published ports; prompts for allowed service sources and confirms the\n    full UFW plan (default no).\n"
     echo
 
     printf "  %s\n" "--audit"
@@ -48,7 +49,7 @@ bootstrap.sh_usage() {
     echo
 
     printf "  %s\n" "--harden"
-    printf "    Preview and confirm missing SSH allow rules for an active UFW policy.\n"
+    printf "    Preview and confirm SSH allow rules and mapped Lynis remediations for an\n    active UFW policy.\n"
     echo
 
     printf "  %s\n" "--status"
@@ -103,6 +104,173 @@ normalize_input() {
 
     shift
   done
+}
+
+lynis_remediation() {
+    local report scan_status=0 before after
+    local -a plan=()
+    local line test_id path current proposed impact answer
+
+    report=${LYNIS_REPORT:-$state_dir/lynis-report.dat}
+    if [[ ! -e /dev/fd/3 ]]; then
+        open_terminal
+    fi
+    info 'Running a fresh Lynis audit for remediation planning…'
+    if ! lynis_scan "$report" scan_status; then
+        case $scan_status in
+            missing) warn 'Lynis is not installed; skipping Lynis remediation.' ;;
+            report-missing) warn 'Lynis report was not produced; skipping Lynis remediation.' ;;
+            stale-report) warn 'Lynis report is not from the current scan; skipping Lynis remediation.' ;;
+            *) warn "Lynis scan failed (status $scan_status); skipping Lynis remediation." ;;
+        esac
+        return 1
+    fi
+
+    while IFS= read -r line; do
+        [[ -n $line ]] && plan+=("$line")
+    done < <(lynis_plan_fixes "$report")
+
+    if (( ${#plan[@]} == 0 )); then
+        info 'No mapped Lynis findings require changes. Unmapped findings remain advisory.'
+        return 0
+    fi
+
+    header 'Planned Lynis remediations' >&3
+    for line in "${plan[@]}"; do
+        IFS=$'\t' read -r test_id path current proposed impact <<< "$line"
+        printf 'Test %s\n' "$test_id" >&3
+        printf '  Path: %s\n' "$path" >&3
+        printf '  Current: %s\n' "$current" >&3
+        printf '  Proposed: %s\n' "$proposed" >&3
+        printf '  Impact: %s\n' "$impact" >&3
+    done
+    printf 'Only explicitly mapped Testpress-managed fixes are applied. Unmapped findings remain advisory.\n' >&3
+    printf 'Apply these Lynis remediations? [y/N] ' >&3
+    IFS= read -r answer <&3 || return 1
+    [[ ${answer,,} == y || ${answer,,} == yes ]] || { warn 'Lynis remediations declined.'; return 1; }
+
+    before=$(mktemp)
+    after=$(mktemp)
+    cp -- "$report" "$before" || { rm -f -- "$before" "$after"; return 1; }
+
+    for line in "${plan[@]}"; do
+        IFS=$'\t' read -r test_id path current proposed impact <<< "$line"
+        # Recheck host state in case files changed during confirmation.
+        local still_needed=0 line2
+        while IFS= read -r line2; do
+            [[ $line2 == "$test_id"$'\t'"$path"$'\t'* ]] && still_needed=1
+        done < <(lynis_plan_fixes "$before")
+        if (( ! still_needed )); then
+            warn "Stopping: $test_id for $path host state changed or is already compliant."
+            rm -f -- "$before" "$after"
+            return 1
+        fi
+        if lynis_apply_fix "$test_id" "$path"; then
+            success "Applied $test_id for $path."
+        else
+            warn "Failed to apply $test_id for $path."
+            rm -f -- "$before" "$after"
+            return 1
+        fi
+    done
+
+    info 'Running Lynis audit after remediation…'
+    if ! lynis_scan "$report" scan_status; then
+        warn "Post-remediation Lynis scan failed (status $scan_status); cannot confirm cleared findings."
+        rm -f -- "$before" "$after"
+        return 1
+    fi
+    cp -- "$report" "$after" || { rm -f -- "$before" "$after"; return 1; }
+
+    local remaining=0
+    for line in "${plan[@]}"; do
+        IFS=$'\t' read -r test_id path current proposed impact <<< "$line"
+        if lynis_report_has_test "$before" "$test_id" && ! lynis_report_has_test "$after" "$test_id"; then
+            success "Lynis $test_id cleared after remediation."
+        elif lynis_report_has_test "$after" "$test_id"; then
+            warn "Lynis $test_id still reported."
+            remaining=1
+        fi
+    done
+    rm -f -- "$before" "$after"
+    (( remaining == 0 ))
+}
+
+lynis_scan() {
+    local report=$1
+    local -n scan_status_ref=$2
+    local started output mtime
+    started=$(date +%s) || return 1
+    if ! command -v lynis >/dev/null; then
+        scan_status_ref=missing
+        return 1
+    fi
+    mkdir -p -- "$(dirname -- "$report")" || return 1
+    if output=$(lynis audit system --quick --report-file "$report" 2>&1); then
+        scan_status_ref=$?
+    else
+        scan_status_ref=$?
+        printf '%s\n' "$output" >&2
+    fi
+    [[ -f $report ]] || { scan_status_ref=report-missing; return 1; }
+    mtime=$(stat -c %Y -- "$report" 2>/dev/null) || { scan_status_ref=report-missing; return 1; }
+    (( mtime >= started )) || { scan_status_ref=stale-report; return 1; }
+    case $scan_status_ref in
+        0|78) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+lynis_report_has_test() {
+    local report=$1 test_id=$2
+    grep -Eq "^(suggestion|warning)\[\]=${test_id}([|:]|$)" "$report"
+}
+
+lynis_managed_file_fix() {
+    # stdout: path\tcurrent\tproposed\timpact
+    local path=$1 expected_mode=$2 expected_owner=$3 expected_group=$4 impact=$5
+    [[ -e $path || -L $path ]] || return 1
+    local current owner group mode
+    owner=$(stat -c %U -- "$path" 2>/dev/null) || return 1
+    group=$(stat -c %G -- "$path" 2>/dev/null) || return 1
+    mode=$(stat -c %a -- "$path" 2>/dev/null) || return 1
+    current="owner=${owner} group=${group} mode=${mode}"
+    [[ $owner == "$expected_owner" && $group == "$expected_group" && $mode == "$expected_mode" ]] && return 1
+    printf '%s\t%s\t%s\t%s\n' "$path" "$current" "owner=${expected_owner} group=${expected_group} mode=${expected_mode}" "$impact"
+}
+
+lynis_plan_fixes() {
+    # stdout: test_id\tpath\tcurrent\tproposed\timpact
+    # Only fix files managed by server-bootstrap (FILE-7524 in Lynis 3.x tests_file_permissions).
+    local report=$1
+    local fix dropin
+    if lynis_report_has_test "$report" FILE-7524; then
+        # lock_bootstrap creates $state_dir 0700 root-owned.
+        if fix=$(lynis_managed_file_fix "$state_dir" 700 root root "Restricts server-bootstrap state/backups; no service restart."); then
+            printf 'FILE-7524\t%s\n' "$fix"
+        fi
+        # NetBird DNS preservation drop-in contains only DNS IPs.
+        dropin=$(netbird_resolved_dropin)
+        if fix=$(lynis_managed_file_fix "$dropin" 644 root root "No service restart; only permissions/ownership change."); then
+            printf 'FILE-7524\t%s\n' "$fix"
+        fi
+    fi
+}
+
+lynis_apply_fix() {
+    local test_id=$1 path=$2 dropin
+    dropin=$(netbird_resolved_dropin)
+    case "$test_id:$path" in
+        FILE-7524:"$state_dir")
+            chown root:root -- "$path" && chmod 700 -- "$path"
+            ;;
+        FILE-7524:"$dropin")
+            chown root:root -- "$path" && chmod 644 -- "$path"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 enable_auto_colors() {
@@ -1001,7 +1169,8 @@ run_with_sudo() {
         declare -p state_dir warpgate_source warpgate_key
         declare -f fail open_terminal colors_enabled paint inline_bold print_in_color cyan_bold \
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
-            read_setup_connection read_ssh_sources confirm_firewall_plan require_ufw_ownership \
+            read_setup_connection normalize_source_list read_ssh_sources show_listener_inventory \
+            read_service_allow_rules confirm_firewall_plan require_ufw_ownership ufw_has_ssh_allow harden_ssh \
             enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
         if [[ $entry == bootstrap && $mode == --setup ]]; then
@@ -1034,29 +1203,41 @@ setup_mode() {
 warpgate_source=46.62.209.94
 warpgate_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
 
+normalize_source_list() {
+    python3 - "$1" "$2" <<'PY'
+import ipaddress, sys
+allow_any = sys.argv[1] == 'allow-any'
+allow_all = False
+sources = {}
+for value in sys.argv[2].split():
+    if allow_any and value.lower() in {'any', 'all', '0.0.0.0/0', '::/0'}:
+        allow_all = True
+        continue
+    try:
+        if '%' in value:
+            raise ValueError()
+        network = ipaddress.ip_network(value)
+        if not allow_any and network.prefixlen == 0:
+            raise ValueError()
+        source = network.network_address if network.prefixlen == network.max_prefixlen else network
+        sources[str(source)] = None
+    except ValueError:
+        sys.exit(f'Invalid source: {value}')
+if allow_all:
+    print('0.0.0.0/0 ::/0')
+else:
+    print(' '.join(sources))
+PY
+}
+
 read_ssh_sources() {
     local -n result=$1
     local line
     printf 'Additional permanent SSH source IPs or CIDRs (space-separated, Enter for none): ' >&3
     IFS= read -r line <&3 || fail 'Could not read SSH sources.'
-    line=$(python3 -c '
-import ipaddress
-import sys
-
-sources = {}
-for value in sys.argv[1].split():
-    try:
-        if "%" in value:
-            raise ValueError()
-        network = ipaddress.ip_network(value)
-        if network.prefixlen == 0:
-            raise ValueError()
-        source = network.network_address if network.prefixlen == network.max_prefixlen else network
-        sources[str(source)] = None
-    except ValueError:
-        sys.exit(f"Invalid SSH source: {value}")
-print(" ".join(sources))
-' "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
+    if [[ -n ${line//[[:space:]]/} ]]; then
+        line=$(normalize_source_list no-any "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
+    fi
     read -r -a result <<< "$line"
 }
 
@@ -1065,6 +1246,103 @@ confirm_firewall_plan() {
     printf 'A UFW backup will be saved under %s/ufw-%s-*.\n' "$state_dir" "$phase" >&3
     printf 'Apply the firewall changes shown above? [y/N] ' >&3
     IFS= read -r answer <&3 && [[ ${answer,,} == y || ${answer,,} == yes ]]
+}
+
+show_listener_inventory() {
+    local proto flags
+    header 'Current network listeners' >&3
+    if command -v ss >/dev/null; then
+        for proto in tcp udp; do
+            flags='-H -lntp'
+            [[ $proto == udp ]] && flags='-H -lnup'
+            printf '%s listeners:\n' "${proto^^}" >&3
+            ss $flags 2>/dev/null | awk -v proto="$proto" '
+                /^[[:space:]]*(State|Netid)/ { next }
+                NF >= 5 {
+                    proc="-"
+                    if (match($0, /users:\(\("[^"]+"/)) {
+                        proc=substr($0, RSTART+9, RLENGTH-10)
+                    }
+                    local=$4
+                    sub(/%[^:]*/, "", local)
+                    pos=match(local, /:[0-9]+$/)
+                    if (pos == 0) next
+                    addr=substr(local, 1, pos-1)
+                    port=substr(local, pos+1)
+                    gsub(/^\[|\]$/, "", addr)
+                    scope="specific"
+                    if (addr == "0.0.0.0" || addr == "::" || addr == "*") scope="all-interfaces"
+                    else if (addr ~ /^127\./ || addr == "::1") scope="loopback"
+                    printf "  %-5s %-6s %-25s %-14s %s\n", proto, port, local, scope, proc
+                }' >&3 || true
+        done
+    else
+        printf '  (ss not available)\n' >&3
+    fi
+    printf '\nDocker-published ports (Docker can bypass UFW for published ports):\n' >&3
+    if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+        docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' '
+            NF==2 && $2 != "" {
+                n=split($2, parts, ", ")
+                for(i=1;i<=n;i++) {
+                    p=parts[i]
+                    if (index(p, "->") == 0) continue
+                    split(p, sides, "->")
+                    proto=sides[2]
+                    sub(/\//, " ", proto)
+                    split(proto, pp, " ")
+                    bind=sides[1]
+                    sub(/:([0-9]+)$/, "", bind)
+                    if (bind == "") bind="0.0.0.0"
+                    printf "  %-5s %-6s %-25s %s\n", pp[2], pp[1], bind, $1
+                }
+            }' >&3 || true
+    else
+        printf '  (none detected / Docker unavailable)\n' >&3
+    fi
+    printf 'Note: loopback-only listeners are not externally reachable. Services bound to all interfaces/specific external addresses may need explicit allow rules.\n' >&3
+}
+
+read_service_allow_rules() {
+    local -n rules_ref=$1
+    local selection token proto port source_spec normalized source item
+    rules_ref=()
+    printf 'Services/ports to keep reachable (port/proto, e.g. 8080/tcp or 53/udp; comma/space-separated; Enter for none): ' >&3
+    IFS= read -r selection <&3 || fail 'Could not read service selection.'
+    [[ -z ${selection//[[:space:]]/} ]] && return 0
+    selection=${selection//,/ }
+    for token in $selection; do
+        proto=tcp
+        port=$token
+        if [[ $token == */* ]]; then
+            if [[ ${token%%/*} =~ ^[0-9]+$ ]]; then
+                port=${token%%/*}
+                proto=${token#*/}
+            else
+                proto=${token%%/*}
+                port=${token#*/}
+            fi
+        fi
+        proto=${proto,,}
+        [[ $proto == tcp || $proto == udp ]] || fail "Invalid protocol in selection: $token"
+        valid_port "$port" || fail "Invalid port in selection: $token"
+        printf 'Allowed source IPs/CIDRs for %s/%s (space-separated, or "any" for unrestricted access; Enter cancels): ' "$proto" "$port" >&3
+        IFS= read -r source_spec <&3 || fail 'Could not read allowed sources.'
+        [[ -n ${source_spec//[[:space:]]/} ]] || fail "No sources specified for ${proto}/${port}."
+        normalized=$(normalize_source_list allow-any "$source_spec") || fail "Invalid source for ${proto}/${port}. Use IP/CIDR or \"any\"."
+        for source in $normalized; do
+            rules_ref+=("$proto|$port|$source")
+        done
+    done
+    local -A seen=()
+    local -a deduped=()
+    for item in "${rules_ref[@]}"; do
+        if [[ -z ${seen[$item]:-} ]]; then
+            seen[$item]=1
+            deduped+=("$item")
+        fi
+    done
+    rules_ref=("${deduped[@]}")
 }
 
 require_ufw_ownership() {
@@ -1268,25 +1546,77 @@ require_pristine_ufw() {
 
 stage_ssh() {
     local setup_source=$1 target=$2 port=$3
-    local source
-    local -a sources
+    local source item proto svc_port
+    local -a sources service_rules=() planned=()
     header "${4:-Warpgate and firewall}" >&3
 
     printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
     [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
     require_pristine_ufw
+    show_listener_inventory
+
     read_ssh_sources sources
-    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
-    printf 'Allow TCP %s from Warpgate (%s).\n' "$port" "$warpgate_source" >&3
+    read_service_allow_rules service_rules
+
+    planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
     for source in "${sources[@]}"; do
         [[ $source != "$warpgate_source" ]] || continue
-        printf 'Allow TCP %s permanently from %s.\n' "$port" "$source" >&3
+        planned+=("tcp|$port|$source|server-bootstrap-ssh-allow|permanent|Additional SSH source")
     done
+    local temp_setup_source=
     if [[ -n $setup_source && $setup_source != "$warpgate_source" && " ${sources[*]} " != *" $setup_source "* ]]; then
-        printf 'Allow TCP %s temporarily from %s.\n' "$port" "$setup_source" >&3
-    else
-        setup_source=
+        temp_setup_source=$setup_source
+        planned+=("tcp|$port|$setup_source|server-bootstrap-temporary|temporary|Current setup SSH source (remove with --finalize-ssh)")
     fi
+    for item in "${service_rules[@]}"; do
+        IFS='|' read -r proto svc_port source <<< "$item"
+        planned+=("$proto|$svc_port|$source|server-bootstrap-service|permanent|Selected service")
+    done
+
+    # Keep the first rule when SSH and service selections overlap.
+    local -a deduped=()
+    local -A seen_rule=()
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        local key="$proto|$svc_port|$source"
+        if [[ -n ${seen_rule[$key]:-} ]]; then
+            continue
+        fi
+        seen_rule[$key]=1
+        deduped+=("$item")
+    done
+    planned=("${deduped[@]}")
+
+    local -A has_any=() has_specific=()
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        if [[ $source == 0.0.0.0/0 ]]; then
+            has_any["$proto|$svc_port"]=1
+        else
+            has_specific["$proto|$svc_port"]=1
+        fi
+    done
+    for item in "${!has_any[@]}"; do
+        if [[ -n ${has_specific[$item]:-} ]]; then
+            warn "Unrestricted and specific sources were both selected for ${item//|//}; UFW applies broader rules first."
+        fi
+    done
+
+    header 'Planned firewall changes' >&3
+    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
+    printf 'No firewall changes will be applied until you confirm.\n' >&3
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
+            printf 'Allow %s %s from any (unrestricted) [%s] (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
+            printf '  Unrestricted access is explicitly requested for %s/%s.\n' "${proto^^}" "$svc_port" >&3
+        else
+            printf 'Allow %s %s from %s (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
+        fi
+    done
+    printf 'Existing UFW guardrails preserved: active/configured UFW or standalone nftables will be refused.\n' >&3
+    printf 'Docker note: Docker-published ports can bypass UFW; review published ports separately.\n' >&3
+    printf 'Keep this admin session open, verify a fresh Warpgate login, then verify selected services from intended source networks before finalizing.\n' >&3
     confirm_firewall_plan before-setup || fail 'Firewall changes declined.'
 
     command -v ufw >/dev/null || apt-get install -y ufw
@@ -1297,16 +1627,12 @@ stage_ssh() {
     backup_ufw before-setup
     apply_ufw default deny incoming
     apply_ufw default allow outgoing
-    apply_ufw allow from "$warpgate_source" to any port "$port" proto tcp comment server-bootstrap-warpgate
-    for source in "${sources[@]}"; do
-        [[ $source != "$warpgate_source" ]] || continue
-        apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
+    for item in "${planned[@]}"; do
+        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+        apply_ufw allow from "$source" to any port "$svc_port" proto "$proto" comment "$comment"
     done
-    if [[ -n $setup_source ]]; then
-        apply_ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
-    fi
     apply_ufw --force enable
-    printf '%s\n' "$warpgate_source" "$setup_source" "$port" "$target" > "$state_dir/pending"
+    printf '%s\n' "$warpgate_source" "$temp_setup_source" "$port" "$target" > "$state_dir/pending"
     record_step ufw-staged
 }
 
@@ -1495,22 +1821,42 @@ initialize() {
   }
 
   setup_ubuntu_user() {
-      local password confirmation groups
+      local password confirmation groups answer
 
       header '[2/5] Ubuntu account' >&3
       if getent passwd ubuntu >/dev/null; then
-          groups=$(id -nG ubuntu) && [[ " $groups " == *' sudo '* ]] ||
-              fail 'The existing ubuntu account needs sudo access. Review its permissions before running setup.'
-          info 'Keeping the existing ubuntu account and password.'
-          return
+          groups=$(id -nG ubuntu 2>/dev/null) || fail 'Could not read ubuntu group memberships.'
+          if [[ " $groups " == *' sudo '* ]]; then
+              success 'Keeping the existing ubuntu account and password. Existing users, passwords, sudo memberships, and SSH keys are preserved.'
+              return
+          fi
+          fail 'The ubuntu account exists but does not have sudo access. Grant sudo access required by Warpgate before running setup.'
       fi
+
+      printf '%s\n' \
+          'No ubuntu account was found.' \
+          'The current Warpgate setup expects an ubuntu sudo account for target access.' \
+          'Existing users, passwords, sudo memberships, and SSH keys will not be changed.' >&3
+      printf 'Create the ubuntu sudo account now? [y/N] ' >&3
+      if ! IFS= read -r answer <&3; then
+          fail 'Could not read account creation confirmation.'
+      fi
+      case ${answer,,} in
+          y|yes) ;;
+          *)
+              info 'Ubuntu account was not created. Exiting before making setup changes.'
+              exit 0
+              ;;
+      esac
+
       printf '%s\n' \
           'Testpress Vault: https://vault.testpress.in' \
           '  Existing project: Copy the saved project password.' \
           '  New project: Create an entry and generate a 16-character password here:' \
           '               https://vault.testpress.in/#/tools/generator' \
           '               Save the entry, then paste the password below.' >&3
-      printf '\nPassword for ubuntu (hidden): ' >&3
+      printf 'Set a password for the ubuntu account. Input is hidden.\n' >&3
+      printf 'Ubuntu password (hidden): ' >&3
       IFS= read -rs password <&3 || fail 'Could not read password.'
       printf '\nConfirm password (hidden): ' >&3
       IFS= read -rs confirmation <&3 || fail 'Could not read password confirmation.'
@@ -1523,7 +1869,7 @@ initialize() {
       printf 'ubuntu:%s\n' "$password" | chpasswd
       unset password confirmation
       usermod --append --groups sudo ubuntu
-      success 'The ubuntu account is configured with sudo access.'
+      success 'The ubuntu account was created with sudo access.'
   }
 
   offer_setup() {
@@ -1569,10 +1915,10 @@ initialize() {
               if [[ ! -f $state_dir/pending ]]; then
                   read_setup_connection "$connection" setup_connection
                   require_pristine_ufw
+                  setup_ubuntu_user
                   : > "$state_dir/steps.log"
                   setup_hostname
                   record_step hostname-configured
-                  setup_ubuntu_user
                   record_step ubuntu-sudo-ready
                   stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
               fi

@@ -48,7 +48,8 @@ run_with_sudo() {
         declare -p state_dir warpgate_source warpgate_key
         declare -f fail open_terminal colors_enabled paint inline_bold print_in_color cyan_bold \
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
-            read_setup_connection read_ssh_sources confirm_firewall_plan require_ufw_ownership \
+            read_setup_connection normalize_source_list read_ssh_sources show_listener_inventory \
+            read_service_allow_rules confirm_firewall_plan require_ufw_ownership ufw_has_ssh_allow harden_ssh \
             enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
         if [[ $entry == bootstrap && $mode == --setup ]]; then

@@ -3,11 +3,13 @@ help: Set up, audit, or harden an Ubuntu server.
 
 flags:
   - long: --setup
-    help: Run interactive bootstrap (default).
+    help: >-
+      Interactive onboarding: preserves existing users/passwords/SSH keys; asks whether to create ubuntu (default no);
+      lists TCP/UDP listeners and Docker-published ports; prompts for allowed service sources and confirms the full UFW plan (default no).
   - long: --audit
     help: Run the server security audit.
   - long: --harden
-    help: Preview and confirm missing SSH allow rules for an active UFW policy.
+    help: Preview and confirm SSH allow rules and mapped Lynis remediations for an active UFW policy.
   - long: --status
     help: Show recorded bootstrap steps.
   - long: --finalize-ssh

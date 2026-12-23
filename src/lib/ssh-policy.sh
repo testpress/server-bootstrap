@@ -1,29 +1,41 @@
 warpgate_source=46.62.209.94
 warpgate_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
 
+normalize_source_list() {
+    python3 - "$1" "$2" <<'PY'
+import ipaddress, sys
+allow_any = sys.argv[1] == 'allow-any'
+allow_all = False
+sources = {}
+for value in sys.argv[2].split():
+    if allow_any and value.lower() in {'any', 'all', '0.0.0.0/0', '::/0'}:
+        allow_all = True
+        continue
+    try:
+        if '%' in value:
+            raise ValueError()
+        network = ipaddress.ip_network(value)
+        if not allow_any and network.prefixlen == 0:
+            raise ValueError()
+        source = network.network_address if network.prefixlen == network.max_prefixlen else network
+        sources[str(source)] = None
+    except ValueError:
+        sys.exit(f'Invalid source: {value}')
+if allow_all:
+    print('0.0.0.0/0 ::/0')
+else:
+    print(' '.join(sources))
+PY
+}
+
 read_ssh_sources() {
     local -n result=$1
     local line
     printf 'Additional permanent SSH source IPs or CIDRs (space-separated, Enter for none): ' >&3
     IFS= read -r line <&3 || fail 'Could not read SSH sources.'
-    line=$(python3 -c '
-import ipaddress
-import sys
-
-sources = {}
-for value in sys.argv[1].split():
-    try:
-        if "%" in value:
-            raise ValueError()
-        network = ipaddress.ip_network(value)
-        if network.prefixlen == 0:
-            raise ValueError()
-        source = network.network_address if network.prefixlen == network.max_prefixlen else network
-        sources[str(source)] = None
-    except ValueError:
-        sys.exit(f"Invalid SSH source: {value}")
-print(" ".join(sources))
-' "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
+    if [[ -n ${line//[[:space:]]/} ]]; then
+        line=$(normalize_source_list no-any "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
+    fi
     read -r -a result <<< "$line"
 }
 
@@ -32,6 +44,103 @@ confirm_firewall_plan() {
     printf 'A UFW backup will be saved under %s/ufw-%s-*.\n' "$state_dir" "$phase" >&3
     printf 'Apply the firewall changes shown above? [y/N] ' >&3
     IFS= read -r answer <&3 && [[ ${answer,,} == y || ${answer,,} == yes ]]
+}
+
+show_listener_inventory() {
+    local proto flags
+    header 'Current network listeners' >&3
+    if command -v ss >/dev/null; then
+        for proto in tcp udp; do
+            flags='-H -lntp'
+            [[ $proto == udp ]] && flags='-H -lnup'
+            printf '%s listeners:\n' "${proto^^}" >&3
+            ss $flags 2>/dev/null | awk -v proto="$proto" '
+                /^[[:space:]]*(State|Netid)/ { next }
+                NF >= 5 {
+                    proc="-"
+                    if (match($0, /users:\(\("[^"]+"/)) {
+                        proc=substr($0, RSTART+9, RLENGTH-10)
+                    }
+                    local=$4
+                    sub(/%[^:]*/, "", local)
+                    pos=match(local, /:[0-9]+$/)
+                    if (pos == 0) next
+                    addr=substr(local, 1, pos-1)
+                    port=substr(local, pos+1)
+                    gsub(/^\[|\]$/, "", addr)
+                    scope="specific"
+                    if (addr == "0.0.0.0" || addr == "::" || addr == "*") scope="all-interfaces"
+                    else if (addr ~ /^127\./ || addr == "::1") scope="loopback"
+                    printf "  %-5s %-6s %-25s %-14s %s\n", proto, port, local, scope, proc
+                }' >&3 || true
+        done
+    else
+        printf '  (ss not available)\n' >&3
+    fi
+    printf '\nDocker-published ports (Docker can bypass UFW for published ports):\n' >&3
+    if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+        docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' '
+            NF==2 && $2 != "" {
+                n=split($2, parts, ", ")
+                for(i=1;i<=n;i++) {
+                    p=parts[i]
+                    if (index(p, "->") == 0) continue
+                    split(p, sides, "->")
+                    proto=sides[2]
+                    sub(/\//, " ", proto)
+                    split(proto, pp, " ")
+                    bind=sides[1]
+                    sub(/:([0-9]+)$/, "", bind)
+                    if (bind == "") bind="0.0.0.0"
+                    printf "  %-5s %-6s %-25s %s\n", pp[2], pp[1], bind, $1
+                }
+            }' >&3 || true
+    else
+        printf '  (none detected / Docker unavailable)\n' >&3
+    fi
+    printf 'Note: loopback-only listeners are not externally reachable. Services bound to all interfaces/specific external addresses may need explicit allow rules.\n' >&3
+}
+
+read_service_allow_rules() {
+    local -n rules_ref=$1
+    local selection token proto port source_spec normalized source item
+    rules_ref=()
+    printf 'Services/ports to keep reachable (port/proto, e.g. 8080/tcp or 53/udp; comma/space-separated; Enter for none): ' >&3
+    IFS= read -r selection <&3 || fail 'Could not read service selection.'
+    [[ -z ${selection//[[:space:]]/} ]] && return 0
+    selection=${selection//,/ }
+    for token in $selection; do
+        proto=tcp
+        port=$token
+        if [[ $token == */* ]]; then
+            if [[ ${token%%/*} =~ ^[0-9]+$ ]]; then
+                port=${token%%/*}
+                proto=${token#*/}
+            else
+                proto=${token%%/*}
+                port=${token#*/}
+            fi
+        fi
+        proto=${proto,,}
+        [[ $proto == tcp || $proto == udp ]] || fail "Invalid protocol in selection: $token"
+        valid_port "$port" || fail "Invalid port in selection: $token"
+        printf 'Allowed source IPs/CIDRs for %s/%s (space-separated, or "any" for unrestricted access; Enter cancels): ' "$proto" "$port" >&3
+        IFS= read -r source_spec <&3 || fail 'Could not read allowed sources.'
+        [[ -n ${source_spec//[[:space:]]/} ]] || fail "No sources specified for ${proto}/${port}."
+        normalized=$(normalize_source_list allow-any "$source_spec") || fail "Invalid source for ${proto}/${port}. Use IP/CIDR or \"any\"."
+        for source in $normalized; do
+            rules_ref+=("$proto|$port|$source")
+        done
+    done
+    local -A seen=()
+    local -a deduped=()
+    for item in "${rules_ref[@]}"; do
+        if [[ -z ${seen[$item]:-} ]]; then
+            seen[$item]=1
+            deduped+=("$item")
+        fi
+    done
+    rules_ref=("${deduped[@]}")
 }
 
 require_ufw_ownership() {

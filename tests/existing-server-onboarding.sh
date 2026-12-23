@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+source <(sed '$d' dist/bootstrap.sh)
+initialize
+state_dir=$(mktemp -d)
+trap 'rm -rf -- "$state_dir"' EXIT
+
+header() { :; }
+info() { printf 'info: %s\n' "$1"; }
+success() { printf 'success: %s\n' "$1"; }
+warn() { printf 'warn: %s\n' "$1"; }
+
+work=$state_dir/work
+mkdir -p "$work"
+open_terminal() { exec 3>"$work/tty" 7<"$work/input"; }
+read() {
+    case ${!#} in
+        answer|line|password|confirmation|selection|source_spec) builtin read "$@" <&7 ;;
+        *) builtin read "$@" ;;
+    esac
+}
+
+# ---------- Account setup with existing hari admin ----------
+accounts=hari
+hari_groups='hari sudo'
+ubuntu_groups=''
+changes=$work/account-changes
+: > "$changes"
+getent() { [[ $* == 'passwd ubuntu' && $accounts == *ubuntu* ]]; }
+id() { [[ $1 == -nG && $2 == ubuntu ]] && printf '%s\n' "$ubuntu_groups"; }
+useradd() { printf 'useradd %s\n' "$*" >> "$changes"; }
+chpasswd() { printf 'chpasswd\n' >> "$changes"; }
+usermod() { printf 'usermod %s\n' "$*" >> "$changes"; }
+
+# Existing hari admin + existing ubuntu sudo account: preserve everything.
+accounts='hari ubuntu'
+ubuntu_groups='ubuntu sudo'
+printf '' > "$work/input"
+output=$(open_terminal; setup_ubuntu_user 3>&1) || true
+printf '%s\n' "$output" | grep -Fq 'Keeping the existing ubuntu account and password.'
+[[ ! -s $changes ]]
+
+# No ubuntu account, decline creation: clean exit, no changes.
+accounts=hari
+ubuntu_groups=''
+printf 'n\n' > "$work/input"
+output=$(open_terminal; setup_ubuntu_user 3>&1)
+printf '%s\n' "$output" | grep -Fq 'Ubuntu account was not created.'
+[[ ! -s $changes ]]
+
+# No ubuntu account, accept creation: prompt for password only after approval.
+printf 'y\nsecret\nsecret\n' > "$work/input"
+(open_terminal; setup_ubuntu_user 3>/dev/null)
+diff -u - "$changes" <<'EXPECTED'
+useradd --create-home --shell /bin/bash ubuntu
+chpasswd
+usermod --append --groups sudo ubuntu
+EXPECTED
+
+# ---------- Listener inventory and firewall planning ----------
+state_dir=$work/state
+mkdir -p "$state_dir"
+changes=$work/firewall-changes
+: > "$changes"
+
+ss() {
+    case "$*" in
+        *-lntp*)
+            printf '%s\n' \
+                'LISTEN 0 4096 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=100,fd=3))' \
+                'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))' \
+                'LISTEN 0 4096 [::]:8080 [::]:* users:(("nginx",pid=2,fd=6))' \
+                'LISTEN 0 4096 10.0.0.5:9000 0.0.0.0:* users:(("app",pid=3,fd=6))'
+            ;;
+        *-lnup*)
+            printf '%s\n' \
+                'LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=4,fd=12))'
+            ;;
+        *) return 99 ;;
+    esac
+}
+
+command() {
+    if [[ $1 == -v && $2 == ufw ]]; then return 0; fi
+    builtin command "$@"
+}
+systemctl() { return 1; }
+grep() {
+    if [[ $* == 'Fxq IPV6=yes /etc/default/ufw' ]]; then return 0; fi
+    env grep "$@"
+}
+ufw() {
+    case "$*" in
+        status) printf 'Status: inactive\n' ;;
+        'show added') : ;;
+        *) printf 'ufw %s\n' "$*" >> "$changes" ;;
+    esac
+}
+backup_ufw() { printf 'backup %s\n' "$*" >> "$changes"; }
+apply_ufw() { printf 'apply %s\n' "$*" >> "$changes"; }
+enroll_warpgate_key() { printf 'enroll %s\n' "$*" >> "$changes"; }
+docker() {
+    case "$1" in
+        info) return 0 ;;
+        ps) printf 'web\t0.0.0.0:3000->3000/tcp, 127.0.0.1:5433->5432/tcp\n' ;;
+        *) return 99 ;;
+    esac
+}
+
+# Inventory output distinguishes loopback, external, and Docker-published ports.
+inventory=$(show_listener_inventory 3>&1)
+printf '%s\n' "$inventory" | grep -Fq 'loopback'
+printf '%s\n' "$inventory" | grep -Fq 'all-interfaces'
+printf '%s\n' "$inventory" | grep -Fq 'nginx'
+printf '%s\n' "$inventory" | grep -Fq 'Docker-published ports'
+printf '%s\n' "$inventory" | grep -Fq 'web'
+
+# Declining firewall plan leaves UFW untouched.
+printf '\n\nn\n' > "$work/input"
+if (open_terminal; stage_ssh 192.0.2.15 10.0.0.2 22 'Test') >/dev/null 2>&1; then
+    printf 'Expected declined firewall plan to fail\n' >&2
+    exit 1
+fi
+[[ ! -s $changes ]]
+
+# Accept plan: SSH + selected services, deduped rules, backup and rules before enabling.
+printf '192.0.2.0/24 192.0.2.0/24\n8080/tcp,53/udp\n203.0.113.0/24 any\n192.0.2.15 any\ny\n' > "$work/input"
+(open_terminal; stage_ssh 192.0.2.15 10.0.0.2 22 'Test') > "$work/tty"
+env grep -Fq 'Enable UFW with default deny incoming' "$work/tty"
+env grep -Fq 'Allow TCP 22 from 46.62.209.94 (Warpgate SSH, permanent)' "$work/tty"
+env grep -Fq 'Unrestricted access is explicitly requested' "$work/tty"
+diff -u - "$changes" <<'EXPECTED'
+enroll 46.62.209.94 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM
+backup before-setup
+apply default deny incoming
+apply default allow outgoing
+apply allow from 46.62.209.94 to any port 22 proto tcp comment server-bootstrap-warpgate
+apply allow from 192.0.2.0/24 to any port 22 proto tcp comment server-bootstrap-ssh-allow
+apply allow from 192.0.2.15 to any port 22 proto tcp comment server-bootstrap-temporary
+apply allow from 0.0.0.0/0 to any port 8080 proto tcp comment server-bootstrap-service
+apply allow from ::/0 to any port 8080 proto tcp comment server-bootstrap-service
+apply allow from 0.0.0.0/0 to any port 53 proto udp comment server-bootstrap-service
+apply allow from ::/0 to any port 53 proto udp comment server-bootstrap-service
+apply --force enable
+EXPECTED
+
+# Existing UFW policy and standalone nftables are still refused.
+: > "$changes"
+ufw() {
+    case "$*" in
+        status) printf 'Status: active\n22/tcp ALLOW IN %s\n' "$warpgate_source" ;;
+        'show added') : ;;
+        *) printf 'ufw %s\n' "$*" >> "$changes" ;;
+    esac
+}
+printf '\n\nn\n' > "$work/input"
+if (open_terminal; stage_ssh 192.0.2.15 10.0.0.2 22 'Test') >/dev/null; then
+    printf 'Expected existing UFW policy to be refused\n' >&2
+    exit 1
+fi
+[[ ! -s $changes ]]
+
+ufw() {
+    case "$*" in
+        status) printf 'Status: inactive\n' ;;
+        'show added') : ;;
+        *) printf 'ufw %s\n' "$*" >> "$changes" ;;
+    esac
+}
+systemctl() { [[ $* == *nftables.service* ]]; }
+if (open_terminal; stage_ssh 192.0.2.15 10.0.0.2 22 'Test') >/dev/null; then
+    printf 'Expected standalone nftables to be refused\n' >&2
+    exit 1
+fi
+[[ ! -s $changes ]]
+
+printf 'Existing server onboarding checks passed.\n'

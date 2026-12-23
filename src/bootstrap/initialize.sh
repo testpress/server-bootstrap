@@ -21,22 +21,42 @@ setup_hostname() {
 }
 
 setup_ubuntu_user() {
-    local password confirmation groups
+    local password confirmation groups answer
 
     header '[2/5] Ubuntu account' >&3
     if getent passwd ubuntu >/dev/null; then
-        groups=$(id -nG ubuntu) && [[ " $groups " == *' sudo '* ]] ||
-            fail 'The existing ubuntu account needs sudo access. Review its permissions before running setup.'
-        info 'Keeping the existing ubuntu account and password.'
-        return
+        groups=$(id -nG ubuntu 2>/dev/null) || fail 'Could not read ubuntu group memberships.'
+        if [[ " $groups " == *' sudo '* ]]; then
+            success 'Keeping the existing ubuntu account and password. Existing users, passwords, sudo memberships, and SSH keys are preserved.'
+            return
+        fi
+        fail 'The ubuntu account exists but does not have sudo access. Grant sudo access required by Warpgate before running setup.'
     fi
+
+    printf '%s\n' \
+        'No ubuntu account was found.' \
+        'The current Warpgate setup expects an ubuntu sudo account for target access.' \
+        'Existing users, passwords, sudo memberships, and SSH keys will not be changed.' >&3
+    printf 'Create the ubuntu sudo account now? [y/N] ' >&3
+    if ! IFS= read -r answer <&3; then
+        fail 'Could not read account creation confirmation.'
+    fi
+    case ${answer,,} in
+        y|yes) ;;
+        *)
+            info 'Ubuntu account was not created. Exiting before making setup changes.'
+            exit 0
+            ;;
+    esac
+
     printf '%s\n' \
         'Testpress Vault: https://vault.testpress.in' \
         '  Existing project: Copy the saved project password.' \
         '  New project: Create an entry and generate a 16-character password here:' \
         '               https://vault.testpress.in/#/tools/generator' \
         '               Save the entry, then paste the password below.' >&3
-    printf '\nPassword for ubuntu (hidden): ' >&3
+    printf 'Set a password for the ubuntu account. Input is hidden.\n' >&3
+    printf 'Ubuntu password (hidden): ' >&3
     IFS= read -rs password <&3 || fail 'Could not read password.'
     printf '\nConfirm password (hidden): ' >&3
     IFS= read -rs confirmation <&3 || fail 'Could not read password confirmation.'
@@ -49,7 +69,7 @@ setup_ubuntu_user() {
     printf 'ubuntu:%s\n' "$password" | chpasswd
     unset password confirmation
     usermod --append --groups sudo ubuntu
-    success 'The ubuntu account is configured with sudo access.'
+    success 'The ubuntu account was created with sudo access.'
 }
 
 offer_setup() {
@@ -95,10 +115,10 @@ bootstrap() {
             if [[ ! -f $state_dir/pending ]]; then
                 read_setup_connection "$connection" setup_connection
                 require_pristine_ufw
+                setup_ubuntu_user
                 : > "$state_dir/steps.log"
                 setup_hostname
                 record_step hostname-configured
-                setup_ubuntu_user
                 record_step ubuntu-sudo-ready
                 stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
             fi

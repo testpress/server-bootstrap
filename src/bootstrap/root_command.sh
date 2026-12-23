@@ -6,6 +6,7 @@ case $mode in
         require_root
         lock_bootstrap
         harden_ssh
+        lynis_remediation
         ;;
     *) bootstrap "$mode" "${args[ssh_connection]-${SSH_CONNECTION:-}}" ;;
 esac
