@@ -389,13 +389,13 @@ install_netbird() (
 )
 
 netbird_profile_settings() {
-    python3 - <<'PY'
+    python3 - "${NETBIRD_CONFIG_DIR:-/var/lib/netbird}" <<'PY'
 import json
 import pathlib
 import re
 import sys
 
-directory = pathlib.Path("/var/lib/netbird")
+directory = pathlib.Path(sys.argv[1])
 try:
     active = json.loads((directory / "active_profile.json").read_text())
     if active["name"] != "default":
@@ -413,14 +413,23 @@ try:
         "DisableClientRoutes": True,
         "DisableServerRoutes": True,
         "DisableDNS": False,
-        "DisableFirewall": True,
+        "DisableFirewall": False,
         "DisableAutoConnect": False,
         "ServerSSHAllowed": False,
     }
     print(management)
     print(interface)
     print(owners[0] if owners else "unowned")
-    print("ready" if all(settings.get(key) is value for key, value in required.items()) else "different")
+    other = {key: value for key, value in required.items() if key != "DisableFirewall"}
+    if all(settings.get(key) is value for key, value in required.items()):
+        print("ready")
+    elif (
+        all(settings.get(key) is value for key, value in other.items())
+        and settings.get("DisableFirewall") is True
+    ):
+        print("firewall-disabled")
+    else:
+        print("different")
 except (OSError, ValueError, KeyError, TypeError):
     sys.exit("Could not read the NetBird service profile from /var/lib/netbird.")
 PY
@@ -460,7 +469,8 @@ for peer in sorted(peers, key=lambda peer: peer.get("status") != "Connected"):
 }
 
 netbird_resolver_target() {
-    [[ -L /etc/resolv.conf ]] && readlink -f /etc/resolv.conf
+    local resolv_conf=${NETBIRD_RESOLV_CONF:-/etc/resolv.conf}
+    [[ -L $resolv_conf ]] && readlink -f -- "$resolv_conf"
 }
 
 netbird_stub_listening() {
@@ -676,7 +686,7 @@ verify_netbird_peer_dns() {
 
 netbird_setup() (
     local target upstream current_upstream routes current_routes profile status interface owner stage
-    local original_link_changed=0 connection_started=0 dns_verified=0
+    local original_link_changed=0 connection_started=0 enable_firewall=0 dns_verified=0
     local -a settings connection up_options
     local management=https://netbird.testpress.in
     local public_domain=example.com
@@ -692,15 +702,16 @@ netbird_setup() (
     resolvectl --cache=no --help >/dev/null 2>&1 ||
         fail 'The resolver must support uncached DNS checks (systemd 248 or later).'
 
-    if [[ -L /etc/resolv.conf ]]; then
+    local resolv_conf=${NETBIRD_RESOLV_CONF:-/etc/resolv.conf}
+    if [[ -L $resolv_conf ]]; then
         target=$(netbird_resolver_target) ||
             fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink or a regular resolv.conf file.'
         case $target in
             /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf) ;;
             *) fail 'The host uses a different resolver. Migrate its upstream DNS to systemd-resolved before running setup.' ;;
         esac
-    elif [[ -f /etc/resolv.conf ]]; then
-        target=/etc/resolv.conf
+    elif [[ -f $resolv_conf ]]; then
+        target=$resolv_conf
     else
         fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink or a regular resolv.conf file.'
     fi
@@ -744,8 +755,12 @@ netbird_setup() (
 
     case $stage in
         Connected)
-            [[ ${settings[3]} == ready && ${connection[3]} == ssh-disabled ]] ||
-                fail 'The connected profile has different settings. Apply the requested flags during a maintenance window.'
+            if [[ ${settings[3]} == firewall-disabled && ${connection[3]} == ssh-disabled ]]; then
+                enable_firewall=1
+            else
+                [[ ${settings[3]} == ready && ${connection[3]} == ssh-disabled ]] ||
+                    fail 'The connected profile has different settings. Apply the requested flags during a maintenance window.'
+            fi
             [[ $target == /run/systemd/resolve/stub-resolv.conf ]] && netbird_dns_is_scoped "$interface" ||
                 fail 'The connected profile does not have safe split DNS. Review its DNS policy during a maintenance window.'
             ;;
@@ -793,7 +808,7 @@ netbird_setup() (
             fail 'Could not assign the unattended NetBird profile to root.'
     fi
     up_options=(--management-url "$management" --disable-dns=false --disable-client-routes
-        --disable-server-routes --allow-server-ssh=false --disable-firewall --disable-auto-connect=false --no-browser)
+        --disable-server-routes --allow-server-ssh=false --disable-firewall=false --disable-auto-connect=false --no-browser)
     case $stage in
         NeedsLogin)
             connection_started=1
@@ -807,7 +822,19 @@ netbird_setup() (
             netbird_command up "${up_options[@]}" >/dev/null 2>&1 ||
                 fail 'Could not reconnect the existing profile. No new setup key was requested.'
             ;;
-        Connected) info 'NetBird is already connected.' ;;
+        Connected)
+            if (( enable_firewall )); then
+                info 'Reconnecting NetBird to enable its firewall…'
+                # netbird up ignores flag changes while already connected.
+                netbird_command down >/dev/null 2>&1 ||
+                    fail 'Could not disconnect the existing NetBird profile to enable its firewall.'
+                connection_started=1
+                netbird_command up "${up_options[@]}" >/dev/null 2>&1 ||
+                    fail 'Could not reconnect the existing profile with the NetBird firewall enabled. No new setup key was requested.'
+            else
+                info 'NetBird is already connected.'
+            fi
+            ;;
     esac
 
     info 'Waiting for NetBird Management, Signal, and split DNS…'
