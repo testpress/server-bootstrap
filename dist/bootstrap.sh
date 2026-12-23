@@ -417,7 +417,7 @@ run_with_sudo() {
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
             read_setup_connection normalize_source_list read_ssh_sources show_listener_inventory \
             read_service_allow_rules confirm_firewall_plan require_ufw_ownership ufw_has_ssh_allow harden_ssh \
-            enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
+            enroll_warpgate_key apply_ufw backup_ufw ufw_is_pristine require_pristine_ufw show_existing_ufw_summary stage_ssh stage_ssh_existing_ufw print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
         if [[ $entry == bootstrap && $mode == --setup ]]; then
             declare -f is_testpress_netbird_management netbird_command install_netbird netbird_profile_settings netbird_status \
@@ -1150,6 +1150,7 @@ read_ssh_sources() {
     local -A seen=()
     result=()
     printf '\nExtra permanent SSH source IPs or CIDRs (optional, e.g. office or VPN IP):\n' >&3
+    printf '  Examples: 203.0.113.10  198.51.100.0/24  2001:db8::1\n' >&3
     printf '  Enter one per line (space-separated also works). Press Enter on a blank line when done.\n' >&3
     while :; do
         printf 'SSH source IP/CIDR (Enter when done): ' >&3
@@ -1245,6 +1246,7 @@ read_service_allow_rules() {
     printf '\nExtra services/ports to allow through UFW (optional):\n' >&3
     printf '  Loopback ports are local-only; only add non-loopback ports you need reachable externally.\n' >&3
     printf '  Enter one port/proto per line (e.g. 8080/tcp or 53/udp; defaults to tcp). Press Enter on a blank line when done.\n' >&3
+    printf '  After each port, you will be asked for allowed source IPs/CIDRs (or "any").\n' >&3
     while :; do
         printf 'Port/proto (Enter when done): ' >&3
         IFS= read -r selection <&3 || fail 'Could not read service selection.'
@@ -1456,7 +1458,11 @@ print_warpgate_setup() {
     paint '1;32' "  ssh -p 2222 \"<your-email>:$(hostnamectl --static)@access.testpress.in\""
     printf '\n\nThen run this on the target:\n\n'
     paint '1;32' "  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/${2:-dist/warpgate.sh} | bash -s -- --finalize-ssh"
-    printf '\n\nSetup is saved. The temporary SSH rule remains in place until you approve removal.\n'
+    if [[ -n ${pending[1]:-} ]]; then
+        printf '\n\nSetup is saved. The temporary SSH rule remains in place until you approve removal.\n'
+    else
+        printf '\n\nSetup is saved. Existing firewall rules were preserved.\n'
+    fi
 }
 
 read_setup_connection() {
@@ -1480,16 +1486,102 @@ read_setup_connection() {
     settings=("$client" "$target" "$port")
 }
 
-require_pristine_ufw() {
+ufw_is_pristine() {
     local status rules
     require_ufw_ownership
     if command -v ufw >/dev/null; then
         status=$(LC_ALL=C ufw status) || fail 'Could not read UFW status.'
         rules=$(LC_ALL=C ufw show added) || fail 'Could not read UFW rules.'
-        [[ $status == 'Status: inactive' && ! $rules =~ (^|$'\n')ufw[[:blank:]] ]] ||
-            fail 'UFW already has a policy. Use bootstrap.sh --harden to add SSH allows to active UFW.'
         grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
+        [[ $status == 'Status: inactive' && ! $rules =~ (^|$'\n')ufw[[:blank:]] ]] || return 1
     fi
+    return 0
+}
+
+require_pristine_ufw() {
+    ufw_is_pristine ||
+        fail 'UFW already has a policy. Use bootstrap.sh --harden to add SSH allows to active UFW.'
+}
+
+show_existing_ufw_summary() {
+    local status
+    status=$(LC_ALL=C ufw status) || fail 'Could not read UFW status.'
+    if grep -Fxq 'Status: active' <<< "$status"; then
+        LC_ALL=C ufw status verbose 2>/dev/null | awk '/^Default:/ { print; exit }' >&3 || true
+        LC_ALL=C ufw status numbered >&3 || true
+    else
+        printf 'UFW is currently inactive, with saved rules:\n' >&3
+        LC_ALL=C ufw show added >&3 || true
+    fi
+}
+
+stage_ssh_existing_ufw() {
+    local target=$1 port=$2
+    local status rules answer need_rule=0 has_broad_ssh=0
+    header "${3:-Warpgate and existing firewall}" >&3
+
+    printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
+    [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
+    require_ufw_ownership
+    grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
+
+    status=$(LC_ALL=C ufw status) || fail 'Could not read UFW status.'
+    if grep -Fxq 'Status: active' <<< "$status"; then
+        rules=$status
+    else
+        rules=$(LC_ALL=C ufw show added) || fail 'Could not read UFW rules.'
+    fi
+
+    if grep -Fxq 'Status: active' <<< "$status"; then
+        if ! ufw_has_ssh_allow "$rules" "$warpgate_source" "$port"; then
+            need_rule=1
+        fi
+        if awk -v port="$port" '
+            { sub(/ #.*/, ""); $1 = $1 }
+            $0 ~ ("^" port "/tcp ALLOW( IN)? (Anywhere|0\\.0\\.0\\.0/0|::/0)($| )") { found = 1 }
+            END { exit !found }
+        ' <<< "$rules"; then
+            has_broad_ssh=1
+        fi
+    else
+        if ! grep -Eq "^ufw allow from ${warpgate_source//./\\.} to any port ${port} proto tcp( |$)" <<< "$rules"; then
+            need_rule=1
+        fi
+    fi
+
+    printf 'Existing UFW rules and defaults will be preserved unchanged.\n' >&3
+    show_existing_ufw_summary
+    if (( has_broad_ssh )); then
+        warn "A broad existing allow rule covers TCP/$port; it will remain in place and may allow SSH from any source." >&3
+    fi
+
+    printf '\nPlanned Warpgate changes:\n' >&3
+    printf '  • Ensure Warpgate SSH key is enrolled for ubuntu (restricted to %s)\n' "$warpgate_source" >&3
+    if (( need_rule )); then
+        printf '  • Append UFW rule: allow TCP %s from %s (comment: server-bootstrap-warpgate)\n' "$port" "$warpgate_source" >&3
+        if ! grep -Fxq 'Status: active' <<< "$status"; then
+            printf '  • UFW will remain inactive until you enable it.\n' >&3
+        fi
+    else
+        printf '  • UFW already allows TCP %s from %s (no firewall rule change needed)\n' "$port" "$warpgate_source" >&3
+    fi
+    printf '  • Node Exporter (optional) can be set up next; it only manages TCP 9100 rules.\n' >&3
+
+    if (( need_rule )); then
+        confirm_firewall_plan before-setup || fail 'Firewall changes declined.'
+    else
+        printf '\nApply Warpgate key setup? [y/N] ' >&3
+        IFS= read -r answer <&3 && [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'Setup declined.'
+    fi
+
+    enroll_warpgate_key "$warpgate_source" "$warpgate_key"
+    record_step warpgate-key-enrolled
+    if (( need_rule )); then
+        backup_ufw before-setup
+        apply_ufw allow from "$warpgate_source" to any port "$port" proto tcp comment server-bootstrap-warpgate
+    fi
+    printf '%s\n' "$warpgate_source" "" "$port" "$target" > "$state_dir/pending"
+    record_step ufw-staged
 }
 
 stage_ssh() {
@@ -2191,14 +2283,27 @@ initialize() {
               fi
               open_terminal
               if [[ ! -f $state_dir/pending ]]; then
+                  local keep_existing_ufw=0 answer
                   read_setup_connection "$connection" setup_connection
-                  require_pristine_ufw
+                  if ! ufw_is_pristine; then
+                      header 'Existing UFW policy detected' >&3
+                      show_existing_ufw_summary
+                      printf '\nKeep existing UFW rules and only add Warpgate SSH (and optional Node Exporter)? [y/N] ' >&3
+                      if ! IFS= read -r answer <&3 || [[ ${answer,,} != y && ${answer,,} != yes ]]; then
+                          fail 'UFW already has a policy. Use bootstrap.sh --harden to add SSH allows to active UFW.'
+                      fi
+                      keep_existing_ufw=1
+                  fi
                   setup_ubuntu_user
                   : > "$state_dir/steps.log"
                   setup_hostname
                   record_step hostname-configured
                   record_step ubuntu-sudo-ready
-                  stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
+                  if (( keep_existing_ufw )); then
+                      stage_ssh_existing_ufw "${setup_connection[1]}" "${setup_connection[2]}" '[3/5] Warpgate and existing firewall'
+                  else
+                      stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
+                  fi
               fi
               if ! offer_setup 'Set up Testpress NetBird on this server?' netbird_setup; then
                   optional_result=1

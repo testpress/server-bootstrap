@@ -19,7 +19,7 @@
 
 ## Server changes
 
-- Setup targets Ubuntu hosts with no existing UFW policy. Use the provisioning console or an unrecorded IPv4 SSH session. Keep the original session open through finalization. Warpgate may record sudo password input.
+- Setup supports pristine Ubuntu hosts and (when confirmed) existing UFW policies via additive Warpgate and optional Node Exporter rules. Use the provisioning console or an unrecorded IPv4 SSH session. Keep the original session open through finalization. Warpgate may record sudo password input.
 - Preserve existing users and passwords. Preview firewall changes and require explicit approval before applying them. Back up UFW before mutation. Keep `--harden` additive on active UFW. Finalize temporary SSH access only after verifying a fresh Warpgate session and confirming removal.
 - Keep audits read-only with respect to system configuration. In text mode, install missing Lynis (and Docker Bench when Docker is installed) before scanning; keep `--prometheus` mode strictly read-only with no installs or scanner output on stdout. Treat findings as advisory and report scanner errors separately.
 - For Node Exporter changes, preserve monitoring access from `65.21.236.56` and the deny for other remote TCP 9100 traffic. Verify access from the monitoring server and rejection from another source. Check Docker port publishing separately because published ports can bypass UFW.

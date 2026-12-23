@@ -171,14 +171,27 @@ bootstrap() {
             fi
             open_terminal
             if [[ ! -f $state_dir/pending ]]; then
+                local keep_existing_ufw=0 answer
                 read_setup_connection "$connection" setup_connection
-                require_pristine_ufw
+                if ! ufw_is_pristine; then
+                    header 'Existing UFW policy detected' >&3
+                    show_existing_ufw_summary
+                    printf '\nKeep existing UFW rules and only add Warpgate SSH (and optional Node Exporter)? [y/N] ' >&3
+                    if ! IFS= read -r answer <&3 || [[ ${answer,,} != y && ${answer,,} != yes ]]; then
+                        fail 'UFW already has a policy. Use bootstrap.sh --harden to add SSH allows to active UFW.'
+                    fi
+                    keep_existing_ufw=1
+                fi
                 setup_ubuntu_user
                 : > "$state_dir/steps.log"
                 setup_hostname
                 record_step hostname-configured
                 record_step ubuntu-sudo-ready
-                stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
+                if (( keep_existing_ufw )); then
+                    stage_ssh_existing_ufw "${setup_connection[1]}" "${setup_connection[2]}" '[3/5] Warpgate and existing firewall'
+                else
+                    stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
+                fi
             fi
             if ! offer_setup 'Set up Testpress NetBird on this server?' netbird_setup; then
                 optional_result=1

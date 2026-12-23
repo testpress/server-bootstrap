@@ -232,4 +232,100 @@ grep -Fq 'Hostname: fermion-action-server-3' <<< "$output"
 grep -Fq 'ssh-finalized' <<< "$output"
 grep -Fq 'sudo dist/bootstrap.sh --audit' <<< "$output"
 
+# read_service_allow_rules tells the user up front that allowed sources are requested after each port.
+printf '\n' > "$work/input"
+services=()
+prompt_out=$(open_terminal; read_service_allow_rules services 3>&1)
+grep -Fq 'allowed source IPs/CIDRs' <<< "$prompt_out"
+
+# ufw_is_pristine distinguishes pristine UFW from active or rule-bearing inactive UFW.
+systemctl() { return 1; }
+ufw() {
+    case "$*" in
+        status) printf 'Status: inactive\n' ;;
+        'show added') : ;;
+    esac
+}
+ufw_is_pristine
+ufw() {
+    case "$*" in
+        status) printf 'Status: active\n22/tcp ALLOW Anywhere\n' ;;
+        'show added') printf 'ufw allow 22/tcp\n' ;;
+    esac
+}
+! ufw_is_pristine
+ufw() {
+    case "$*" in
+        status) printf 'Status: inactive\n' ;;
+        'show added') printf 'ufw allow 80/tcp\n' ;;
+    esac
+}
+! ufw_is_pristine
+
+# stage_ssh_existing_ufw preserves existing active UFW rules, warns on broad SSH, and writes empty temp source.
+: > "$changes"
+ssh-keygen() { return 0; }
+ufw() {
+    case "$*" in
+        status) printf 'Status: active\n80/tcp ALLOW Anywhere\n22/tcp ALLOW Anywhere\n' ;;
+        'status verbose') printf 'Default: deny (incoming), allow (outgoing), disabled (routed)\n' ;;
+        'status numbered') printf '[ 1] 80/tcp ALLOW IN Anywhere\n[ 2] 22/tcp ALLOW IN Anywhere\n' ;;
+        *) printf 'ufw %s\n' "$*" >> "$changes" ;;
+    esac
+}
+# Declining leaves UFW and key untouched.
+printf 'n\n' > "$work/input"
+if (open_terminal; stage_ssh_existing_ufw 10.0.0.2 22 'Test') >/dev/null 2>&1; then
+    printf 'Expected declined existing-UFW setup to fail\n' >&2
+    exit 1
+fi
+[[ ! -s $changes ]]
+grep -Fq 'A broad existing allow rule covers TCP/22' "$work/tty"
+
+# Accepting enrolls Warpgate key, backs up UFW, appends only Warpgate SSH rule, and leaves temp source empty.
+printf 'y\n' > "$work/input"
+(open_terminal; stage_ssh_existing_ufw 10.0.0.2 22 'Test') >/dev/null
+diff -u - "$changes" <<EXPECTED
+enroll $warpgate_source $warpgate_key
+backup before-setup
+apply allow from $warpgate_source to any port 22 proto tcp comment server-bootstrap-warpgate
+EXPECTED
+mapfile -t pending_lines < "$state_dir/pending"
+[[ ${pending_lines[0]} == "$warpgate_source" && -z ${pending_lines[1]} && ${pending_lines[2]} == 22 && ${pending_lines[3]} == 10.0.0.2 ]]
+
+# When Warpgate SSH rule already exists on active UFW, no backup or UFW mutation occurs.
+: > "$changes"
+ufw() {
+    case "$*" in
+        status) printf 'Status: active\n22/tcp ALLOW %s # server-bootstrap-warpgate\n' "$warpgate_source" ;;
+        'status verbose') printf 'Default: deny (incoming), allow (outgoing), disabled (routed)\n' ;;
+        'status numbered') printf '[ 1] 22/tcp ALLOW IN %s # server-bootstrap-warpgate\n' "$warpgate_source" ;;
+        *) printf 'ufw %s\n' "$*" >> "$changes" ;;
+    esac
+}
+printf 'y\n' > "$work/input"
+(open_terminal; stage_ssh_existing_ufw 10.0.0.2 22 'Test') >/dev/null
+grep -Fq 'no firewall rule change needed' "$work/tty"
+diff -u - "$changes" <<EXPECTED
+enroll $warpgate_source $warpgate_key
+EXPECTED
+
+# On inactive UFW with saved rules, Warpgate rule is added without enabling UFW.
+: > "$changes"
+ufw() {
+    case "$*" in
+        status) printf 'Status: inactive\n' ;;
+        'show added') printf 'ufw allow 80/tcp\n' ;;
+        *) printf 'ufw %s\n' "$*" >> "$changes" ;;
+    esac
+}
+printf 'y\n' > "$work/input"
+(open_terminal; stage_ssh_existing_ufw 10.0.0.2 22 'Test') >/dev/null
+grep -Fq 'remain inactive until you enable it' "$work/tty"
+diff -u - "$changes" <<EXPECTED
+enroll $warpgate_source $warpgate_key
+backup before-setup
+apply allow from $warpgate_source to any port 22 proto tcp comment server-bootstrap-warpgate
+EXPECTED
+
 printf 'Existing server onboarding checks passed.\n'

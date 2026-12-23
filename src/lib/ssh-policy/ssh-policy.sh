@@ -34,6 +34,7 @@ read_ssh_sources() {
     local -A seen=()
     result=()
     printf '\nExtra permanent SSH source IPs or CIDRs (optional, e.g. office or VPN IP):\n' >&3
+    printf '  Examples: 203.0.113.10  198.51.100.0/24  2001:db8::1\n' >&3
     printf '  Enter one per line (space-separated also works). Press Enter on a blank line when done.\n' >&3
     while :; do
         printf 'SSH source IP/CIDR (Enter when done): ' >&3
@@ -129,6 +130,7 @@ read_service_allow_rules() {
     printf '\nExtra services/ports to allow through UFW (optional):\n' >&3
     printf '  Loopback ports are local-only; only add non-loopback ports you need reachable externally.\n' >&3
     printf '  Enter one port/proto per line (e.g. 8080/tcp or 53/udp; defaults to tcp). Press Enter on a blank line when done.\n' >&3
+    printf '  After each port, you will be asked for allowed source IPs/CIDRs (or "any").\n' >&3
     while :; do
         printf 'Port/proto (Enter when done): ' >&3
         IFS= read -r selection <&3 || fail 'Could not read service selection.'
