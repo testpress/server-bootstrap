@@ -19,7 +19,7 @@ version_command() {
 }
 
 security_audit.sh_usage() {
-  printf "security-audit.sh - Audit Ubuntu server security using installed tools and Testpress policy checks.\n\n"
+  printf "security-audit.sh - Audit Ubuntu server security with Lynis, Docker Bench, and Testpress policy checks (auto-installs missing scanners in text mode; --prometheus stays read-only).\n\n"
 
   printf "%s\n" "Usage:"
   printf "  security-audit.sh [OPTIONS]\n"
@@ -32,7 +32,7 @@ security_audit.sh_usage() {
     printf "%s\n" "Options:"
 
     printf "  %s\n" "--prometheus"
-    printf "    Print check results in Prometheus text format.\n"
+    printf "    Print check results in Prometheus text format without installing missing\n    scanners.\n"
     echo
 
     printf "  %s\n" "--ssh-port PORT"
@@ -233,7 +233,8 @@ run_with_sudo() {
                 netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
                 enroll_netbird verify_netbird_peer_dns netbird_setup \
                 docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup \
-                audit_result print_lynis_summary audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
+                audit_result install_lynis install_docker_bench print_lynis_summary audit_lynis audit_docker_bench \
+                audit_netbird audit_testpress_firewall security_audit \
                 lynis_remediation lynis_scan lynis_report_has_test lynis_managed_file_fix lynis_plan_fixes lynis_apply_fix
         fi
         printf '%s "$@"\n' "$entry"
@@ -1160,11 +1161,64 @@ audit_result() {
     fi
 }
 
+install_lynis() (
+    command -v lynis >/dev/null && exit 0
+    umask 022
+    info 'Installing Lynis from the Ubuntu package repository…' >&2
+    apt-get update >&2 &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends lynis >&2 ||
+        exit 1
+    command -v lynis >/dev/null
+)
+
+install_docker_bench() (
+    local version=v1.6.1 install_dir=/opt/docker-bench-security wrapper=/usr/local/bin/docker-bench-security.sh tmp
+    command -v docker-bench-security.sh >/dev/null && exit 0
+    command -v curl >/dev/null && command -v tar >/dev/null || {
+        warn 'docker-bench-security installation requires curl and tar.' >&2
+        exit 1
+    }
+    umask 022
+    info "Installing docker-bench-security ${version}…" >&2
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    mkdir -p -- "$tmp/extract" || exit 1
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
+        "https://github.com/docker/docker-bench-security/archive/refs/tags/${version}.tar.gz" \
+        -o "$tmp/archive.tar.gz" || exit 1
+    tar -xzf "$tmp/archive.tar.gz" --strip-components=1 -C "$tmp/extract" || exit 1
+    [[ -f $tmp/extract/docker-bench-security.sh ]] || exit 1
+    chmod 0755 "$tmp/extract" "$tmp/extract/docker-bench-security.sh" || exit 1
+    rm -rf -- "$install_dir" || exit 1
+    mv -- "$tmp/extract" "$install_dir" || exit 1
+    install -d -m 0755 "$(dirname -- "$wrapper")" || exit 1
+    # Upstream resolves functions/ and tests/ relative to the current directory.
+    cat > "$wrapper" <<EOF || exit 1
+#!/bin/sh
+set -eu
+cd "$install_dir"
+exec bash ./docker-bench-security.sh "\$@"
+EOF
+    chmod 0755 "$wrapper" || exit 1
+    command -v docker-bench-security.sh >/dev/null
+)
+
 print_lynis_summary() {
     local report=$1 index tests warnings suggestions
     [[ -f $report ]] || return 0
     index=$(awk -F= '$1 == "hardening_index" { print $2; exit }' "$report")
-    tests=$(awk -F= '$1 == "tests_executed" { print $2; exit }' "$report")
+    # Real Lynis reports list pipe-delimited test IDs; count them instead of dumping the full list.
+    tests=$(awk -F= '
+        $1 == "tests_executed" {
+            val = $2
+            if (val ~ /^[0-9]+$/) { print val; exit }
+            n = split(val, parts, "|")
+            count = 0
+            for (i = 1; i <= n; i++) if (parts[i] != "") count++
+            print count
+            exit
+        }
+    ' "$report")
     warnings=$(grep -c '^warning\[\]=' "$report" || true)
     suggestions=$(grep -c '^suggestion\[\]=' "$report" || true)
     printf '\nLynis summary (%s):\n' "$report"
@@ -1183,9 +1237,16 @@ print_lynis_summary() {
 audit_lynis() {
     local status=0 report=/var/log/lynis-report.dat
     if ! command -v lynis >/dev/null; then
-        lynis_missing=1
-        audit_result lynis missing 'Not installed (install with: sudo apt-get install -y lynis)'
-        return
+        if [[ $format == prometheus ]]; then
+            lynis_missing=1
+            audit_result lynis missing 'Not installed (install with: sudo apt-get install -y lynis)'
+            return
+        fi
+        if ! install_lynis; then
+            lynis_missing=1
+            audit_result lynis error 'Failed to install Lynis automatically'
+            return 1
+        fi
     fi
     lynis audit system --quick --report-file "$report" >&2 || status=$?
     case $status in
@@ -1208,9 +1269,19 @@ audit_docker_bench() {
     local bench
     if ! command -v docker >/dev/null; then
         audit_result docker_bench not_applicable 'Docker is not installed'
-    elif ! bench=$(command -v docker-bench-security.sh); then
-        audit_result docker_bench missing 'docker-bench-security.sh is not installed'
-    elif env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+        return
+    fi
+    if ! bench=$(command -v docker-bench-security.sh); then
+        if [[ $format == prometheus ]]; then
+            audit_result docker_bench missing 'docker-bench-security.sh is not installed'
+            return
+        fi
+        if ! install_docker_bench || ! bench=$(command -v docker-bench-security.sh); then
+            audit_result docker_bench error 'Failed to install docker-bench-security.sh automatically'
+            return 1
+        fi
+    fi
+    if env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
         "$bench" -l "$report_dir/docker-bench" >&2; then
         audit_result docker_bench completed "Report saved under $report_dir/docker-bench"
     else
@@ -1310,6 +1381,9 @@ security_audit() (
             printf '  • Lynis did not run because it is not installed.\n'
             printf '    Install it with: sudo apt-get install -y lynis\n'
             printf '    Then re-run:     sudo dist/security-audit.sh\n'
+        elif (( warn_count > 0 )); then
+            printf '\nHarden (checks SSH allow rules and mapped Lynis fixes; unmapped findings stay advisory):\n'
+            printf '  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/bootstrap.sh | sudo bash -s -- --harden\n'
         fi
     fi
     return "$failed"

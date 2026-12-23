@@ -204,4 +204,32 @@ exec 3>"$work/tty" 7<"$work/input"
 offer_hardening
 (( remediation_ran == 1 ))
 
+# Re-running bootstrap --setup on a completed server prints a verification summary and exits 0.
+printf '%s\n' "$warpgate_source" 192.0.2.15 22 10.0.0.2 > "$state_dir/completed"
+printf '%s\n' hostname-configured ubuntu-sudo-ready warpgate-key-enrolled ufw-staged ssh-finalized > "$state_dir/steps.log"
+require_root() { :; }
+lock_bootstrap() { :; }
+header() { printf '%s\n' "$1"; }
+hostnamectl() { printf 'fermion-action-server-3\n'; }
+audit_testpress_firewall() {
+    audit_result ufw pass 'Active, boot-enabled, IPv6 enabled'
+    audit_result warpgate_ssh_allow pass "TCP/$1 allowed from $warpgate_source"
+    audit_result warpgate_account_key pass 'ubuntu has sudo and restricted Warpgate key'
+    audit_result monitoring_firewall pass 'TCP/9100 restricted to 65.21.236.56'
+}
+audit_netbird() {
+    audit_result netbird missing 'Not installed (optional; install with dist/netbird.sh)'
+}
+run_with_sudo() { printf '%s\n' "$*" > "$work/sudo-args"; }
+bootstrap --setup ''
+grep -Fq 'show_completed_summary' "$work/sudo-args"
+output=$(show_completed_summary)
+grep -Fq 'Server setup is already complete' <<< "$output"
+grep -Fq 'ufw' <<< "$output"
+grep -Fq 'warpgate_account_key' <<< "$output"
+grep -Fq 'Checks: 4 passed | 0 warnings | 1 missing | 0 errors' <<< "$output"
+grep -Fq 'Hostname: fermion-action-server-3' <<< "$output"
+grep -Fq 'ssh-finalized' <<< "$output"
+grep -Fq 'sudo dist/bootstrap.sh --audit' <<< "$output"
+
 printf 'Existing server onboarding checks passed.\n'

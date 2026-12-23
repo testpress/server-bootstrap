@@ -99,6 +99,81 @@ scan_status=1
 if audit_lynis > "$state_dir/audit"; then exit 1; fi
 grep -Fxq 'server_bootstrap_security_audit{check="lynis",status="error"} 1' "$state_dir/audit"
 
+# Prometheus mode stays read-only when scanners are missing.
+pass_count=0 warn_count=0 missing_count=0 error_count=0 lynis_missing=0 lynis_report_file=
+report_dir=$state_dir
+install_lynis() { printf 'install_lynis\n' >> "$state_dir/installs"; return 0; }
+install_docker_bench() { printf 'install_docker_bench\n' >> "$state_dir/installs"; return 0; }
+command() {
+    case "$*" in
+        '-v lynis'|'-v docker-bench-security.sh') return 1 ;;
+        '-v docker') return 0 ;;
+        *) builtin command "$@" ;;
+    esac
+}
+: > "$state_dir/installs"
+audit_lynis | grep -Fxq 'server_bootstrap_security_audit{check="lynis",status="missing"} 1'
+audit_docker_bench | grep -Fxq 'server_bootstrap_security_audit{check="docker_bench",status="missing"} 1'
+[[ ! -s $state_dir/installs ]]
+
+# Text mode auto-installs missing Lynis and Docker Bench (when Docker is installed).
+format=text
+mock_bin=$(mktemp -d)
+trap 'rm -rf -- "$state_dir" "$mock_bin"' EXIT
+install_lynis() {
+    printf 'install_lynis\n' >> "$state_dir/installs"
+    cat > "$mock_bin/lynis" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod 0755 "$mock_bin/lynis"
+}
+install_docker_bench() {
+    printf 'install_docker_bench\n' >> "$state_dir/installs"
+    cat > "$mock_bin/docker-bench-security.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod 0755 "$mock_bin/docker-bench-security.sh"
+}
+command() {
+    case "$*" in
+        '-v lynis') [[ -x $mock_bin/lynis ]] && printf '%s\n' "$mock_bin/lynis" ;;
+        '-v docker-bench-security.sh') [[ -x $mock_bin/docker-bench-security.sh ]] && printf '%s\n' "$mock_bin/docker-bench-security.sh" ;;
+        '-v docker') return "$docker_present" ;;
+        *) builtin command "$@" ;;
+    esac
+}
+lynis() { "$mock_bin/lynis" "$@"; }
+
+# Without Docker, docker_bench is not_applicable and install_docker_bench is not called.
+: > "$state_dir/installs"
+docker_present=1
+output=$(audit_docker_bench)
+grep -Fq 'not_applicable' <<< "$output"
+[[ ! -s $state_dir/installs ]]
+
+# With Docker present, both missing scanners are installed and executed.
+docker_present=0
+output=$(audit_lynis; audit_docker_bench)
+grep -Fq 'lynis' <<< "$output" && grep -Fq 'completed' <<< "$output"
+grep -Fq 'docker_bench' <<< "$output"
+diff -u - "$state_dir/installs" <<'EXPECTED'
+install_lynis
+install_docker_bench
+EXPECTED
+
+# Install failures report error instead of silently passing.
+rm -f -- "$mock_bin/lynis" "$mock_bin/docker-bench-security.sh"
+install_lynis() { return 1; }
+install_docker_bench() { return 1; }
+if output=$(audit_lynis); then exit 1; fi
+grep -Fq 'error' <<< "$output"
+grep -Fq 'Failed to install Lynis' <<< "$output"
+if output=$(audit_docker_bench); then exit 1; fi
+grep -Fq 'error' <<< "$output"
+grep -Fq 'Failed to install docker-bench-security.sh' <<< "$output"
+
 # ufw_has_ssh_allow accepts both `ufw status` (ALLOW) and `ufw status verbose/numbered` (ALLOW IN).
 ufw_has_ssh_allow "22/tcp                     ALLOW       $warpgate_source # server-bootstrap-warpgate" "$warpgate_source" 22
 ufw_has_ssh_allow "22/tcp                     ALLOW IN    $warpgate_source # server-bootstrap-warpgate" "$warpgate_source" 22
@@ -116,5 +191,27 @@ grep -Fq 'Hardening index: 67' <<< "$summary"
 grep -Fq 'Tests performed: 245' <<< "$summary"
 grep -Fq 'Warnings: 1 | Suggestions: 1' <<< "$summary"
 grep -Fq 'FILE-7524: Consider restricting file permissions' <<< "$summary"
+
+
+# Real Lynis tests_executed is pipe-delimited; summarize it as a count.
+cat > "$state_dir/lynis-report-list.dat" <<'EOF'
+hardening_index=62
+tests_executed=HRDN-7231|FILE-7524|PKGS-7392|
+warning[]=PKGS-7392|Found one or more vulnerable packages.|
+EOF
+summary=$(print_lynis_summary "$state_dir/lynis-report-list.dat")
+grep -Fq 'Tests performed: 3' <<< "$summary"
+! grep -Fq 'HRDN-7231' <<< "$summary"
+
+# Text-mode security_audit prints the --harden command after Summary when warnings exist.
+require_root() { :; }
+audit_lynis() { audit_result lynis warning 'Review warnings'; }
+audit_docker_bench() { audit_result docker_bench not_applicable 'Docker is not installed'; }
+audit_testpress_firewall() { audit_result ufw pass 'Active'; }
+audit_netbird() { audit_result netbird missing 'Not installed'; }
+# Run security_audit with a temp report directory since /var/log requires root.
+eval "$(declare -f security_audit | sed "s|/var/log/server-bootstrap-audit|$state_dir|")"
+output=$(security_audit text 22)
+grep -Fq 'curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/bootstrap.sh | sudo bash -s -- --harden' <<< "$output"
 
 printf 'Security lifecycle checks passed.\n'

@@ -1,9 +1,9 @@
 name: security-audit.sh
-help: Audit Ubuntu server security using installed tools and Testpress policy checks.
+help: Audit Ubuntu server security with Lynis, Docker Bench, and Testpress policy checks (auto-installs missing scanners in text mode; --prometheus stays read-only).
 
 flags:
   - long: --prometheus
-    help: Print check results in Prometheus text format.
+    help: Print check results in Prometheus text format without installing missing scanners.
   - long: --ssh-port
     arg: port
     default: "22"

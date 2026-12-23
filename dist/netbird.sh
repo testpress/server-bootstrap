@@ -232,7 +232,8 @@ run_with_sudo() {
                 netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
                 enroll_netbird verify_netbird_peer_dns netbird_setup \
                 docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup \
-                audit_result print_lynis_summary audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
+                audit_result install_lynis install_docker_bench print_lynis_summary audit_lynis audit_docker_bench \
+                audit_netbird audit_testpress_firewall security_audit \
                 lynis_remediation lynis_scan lynis_report_has_test lynis_managed_file_fix lynis_plan_fixes lynis_apply_fix
         fi
         printf '%s "$@"\n' "$entry"

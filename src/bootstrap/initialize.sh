@@ -112,13 +112,40 @@ offer_hardening() {
     offer_setup 'Run hardening now?' lynis_remediation
 }
 
+show_completed_summary() {
+    local ssh_port=22 host format=text
+    local pass_count=0 warn_count=0 missing_count=0 error_count=0
+    local -a completed=()
+
+    if [[ -f $state_dir/completed ]]; then
+        mapfile -t completed < "$state_dir/completed"
+        ssh_port=${completed[2]:-22}
+    fi
+    host=$(hostnamectl --static 2>/dev/null || hostname 2>/dev/null || printf 'unknown')
+
+    header 'Server setup is already complete'
+    printf 'Verified status:\n'
+    audit_testpress_firewall "$ssh_port" || true
+    audit_netbird || true
+    printf '\nSummary:\n'
+    printf '  • Hostname: %s\n' "$host"
+    printf '  • Checks: %d passed | %d warnings | %d missing | %d errors\n' \
+        "$pass_count" "$warn_count" "$missing_count" "$error_count"
+    printf '\n'
+    show_progress
+    printf '\nNext steps:\n'
+    printf '  • Full security audit (Lynis, Docker Bench, policies): sudo dist/bootstrap.sh --audit\n'
+    printf '  • Add SSH allow rules or run Lynis remediations:       sudo dist/bootstrap.sh --harden\n'
+    printf '  • Show recorded steps only:                            sudo dist/bootstrap.sh --status\n'
+}
+
 bootstrap() {
     local mode=$1 connection=$2 optional_result=0 ssh_port=22
     local -a setup_connection pending
     if (( EUID != 0 )); then
         case $mode in
             --setup)
-                run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_setup offer_hardening
+                run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_setup offer_hardening show_completed_summary
                 return
                 ;;
             --finalize-ssh)
@@ -138,7 +165,10 @@ bootstrap() {
             finalize_ssh "$connection" '[5/5] Finalize SSH access'
             ;;
         --setup)
-            [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized. Use --status, --audit, or --harden instead.'
+            if [[ -f $state_dir/completed ]]; then
+                show_completed_summary
+                return 0
+            fi
             open_terminal
             if [[ ! -f $state_dir/pending ]]; then
                 read_setup_connection "$connection" setup_connection
