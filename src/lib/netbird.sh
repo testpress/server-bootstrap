@@ -105,6 +105,43 @@ netbird_stub_listening() {
     '
 }
 
+netbird_resolved_dropin() {
+    printf '%s\n' /etc/systemd/resolved.conf.d/99-server-bootstrap-netbird.conf
+}
+
+netbird_resolv_conf_nameservers() {
+    awk '$1 == "nameserver" {
+        server = $2
+        sub(/%.*$/, "", server)
+        if (server != "" && server != "127.0.0.53" && server != "127.0.0.1" && server != "::1")
+            print server
+    }' "${NETBIRD_RESOLV_CONF:-/etc/resolv.conf}"
+}
+
+netbird_ensure_resolved_upstreams() {
+    local interface=$1 upstream dropin
+    local -a nameservers=()
+    upstream=$(netbird_upstream_dns "$interface") || return 1
+    [[ -z $upstream ]] || return 0
+
+    mapfile -t nameservers < <(netbird_resolv_conf_nameservers)
+    (( ${#nameservers[@]} > 0 )) || return 1
+
+    netbird_save_resolver_backup || return 1
+
+    dropin=$(netbird_resolved_dropin)
+    install -d -- /etc/systemd/resolved.conf.d || return 1
+    if [[ ! -f $dropin && ! -e $state_dir/netbird-resolved-dns.conf ]]; then
+        : >"$state_dir/netbird-resolved-dns-created" || return 1
+    fi
+    {
+        printf '%s\n' '# Managed by server-bootstrap for NetBird setup.' '[Resolve]'
+        printf 'DNS=%s\n' "${nameservers[*]}"
+    } >"$dropin" || return 1
+    systemctl restart systemd-resolved.service || return 1
+    netbird_stub_listening || return 1
+}
+
 set_netbird_resolver_link() (
     local target=$1 directory
     directory=$(mktemp -d /etc/.server-bootstrap-dns.XXXXXX) || exit 1
@@ -113,25 +150,59 @@ set_netbird_resolver_link() (
         mv -Tf -- "$directory/resolv.conf" /etc/resolv.conf
 )
 
+netbird_save_resolver_backup() {
+    local dropin
+    [[ -e $state_dir/netbird-resolv.conf || -L $state_dir/netbird-resolv.conf ]] && return 0
+    dropin=$(netbird_resolved_dropin)
+    if [[ -f $dropin ]]; then
+        cp -a -- "$dropin" "$state_dir/netbird-resolved-dns.conf" || return 1
+    fi
+    cp -a -- /etc/resolv.conf "$state_dir/netbird-resolv.conf"
+}
+
 restore_netbird_resolver() {
-    local backup=$state_dir/netbird-resolv.conf target
-    if [[ ! -L $backup ]]; then
-        info 'No resolver link change was saved by NetBird setup.'
+    local backup=$state_dir/netbird-resolv.conf dropin_backup=$state_dir/netbird-resolved-dns.conf
+    local target
+    if [[ ! -e $backup && ! -L $backup && ! -e $dropin_backup && ! -f $state_dir/netbird-resolved-dns-created ]]; then
+        info 'No resolver change was saved by NetBird setup.'
         return
     fi
 
-    info 'Checking the current resolver link…'
-    target=$(netbird_resolver_target) || fail 'The current resolver is no longer managed by this script.'
-    case $target in
-        /run/systemd/resolve/stub-resolv.conf)
-            target=$(readlink -- "$backup") || fail 'Could not read the saved resolver link.'
-            set_netbird_resolver_link "$target" || fail "Could not restore the resolver link from $backup."
-            ;;
-        /run/systemd/resolve/resolv.conf) ;;
-        *) fail "The resolver link changed outside setup. Review $backup before restoring it." ;;
-    esac
-    rm -- "$backup" || fail "Could not remove the saved resolver link at $backup."
-    success 'Restored the original systemd-resolved uplink link.'
+    info 'Checking the current resolver configuration…'
+    if [[ -L $backup ]]; then
+        target=$(netbird_resolver_target) || fail 'The current resolver is no longer managed by this script.'
+        case $target in
+            /run/systemd/resolve/stub-resolv.conf)
+                target=$(readlink -- "$backup") || fail 'Could not read the saved resolver link.'
+                set_netbird_resolver_link "$target" || fail "Could not restore the resolver link from $backup."
+                ;;
+            /run/systemd/resolve/resolv.conf) ;;
+            *) fail "The resolver link changed outside setup. Review $backup before restoring it." ;;
+        esac
+        rm -- "$backup" || fail "Could not remove the saved resolver backup at $backup."
+    elif [[ -f $backup ]]; then
+        if [[ -L /etc/resolv.conf ]]; then
+            [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||
+                fail "The resolver link changed outside setup. Review $backup before restoring it."
+            rm -f -- /etc/resolv.conf || fail "Could not restore the resolver configuration from $backup."
+        elif ! cmp -s -- "$backup" /etc/resolv.conf; then
+            fail "The resolver changed outside setup. Review $backup before restoring it."
+        fi
+        cp -a -- "$backup" /etc/resolv.conf || fail "Could not restore the resolver configuration from $backup."
+        rm -- "$backup" || fail "Could not remove the saved resolver backup at $backup."
+    elif [[ -e $backup ]]; then
+        fail "The saved resolver backup at $backup is not a supported type."
+    fi
+    if [[ -e $dropin_backup ]]; then
+        cp -a -- "$dropin_backup" "$(netbird_resolved_dropin)" || fail "Could not restore the saved systemd-resolved DNS configuration."
+        rm -- "$dropin_backup" || fail "Could not remove the saved systemd-resolved DNS configuration."
+        systemctl restart systemd-resolved.service || fail 'Could not restart systemd-resolved after restoring DNS configuration.'
+    elif [[ -f $state_dir/netbird-resolved-dns-created ]]; then
+        rm -f -- "$(netbird_resolved_dropin)" || fail 'Could not remove the systemd-resolved DNS configuration created by setup.'
+        rm -- "$state_dir/netbird-resolved-dns-created" || fail 'Could not remove the saved systemd-resolved DNS marker.'
+        systemctl restart systemd-resolved.service || fail 'Could not restart systemd-resolved after removing DNS configuration.'
+    fi
+    success 'Restored the original resolver configuration.'
 }
 
 netbird_upstream_dns() {
@@ -255,12 +326,18 @@ netbird_setup() (
     resolvectl --cache=no --help >/dev/null 2>&1 ||
         fail 'The resolver must support uncached DNS checks (systemd 248 or later).'
 
-    target=$(netbird_resolver_target) ||
-        fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink.'
-    case $target in
-        /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf) ;;
-        *) fail 'The host uses a different resolver. Migrate its upstream DNS to systemd-resolved before running setup.' ;;
-    esac
+    if [[ -L /etc/resolv.conf ]]; then
+        target=$(netbird_resolver_target) ||
+            fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink or a regular resolv.conf file.'
+        case $target in
+            /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf) ;;
+            *) fail 'The host uses a different resolver. Migrate its upstream DNS to systemd-resolved before running setup.' ;;
+        esac
+    elif [[ -f /etc/resolv.conf ]]; then
+        target=/etc/resolv.conf
+    else
+        fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink or a regular resolv.conf file.'
+    fi
     [[ -r /run/systemd/resolve/stub-resolv.conf ]] && netbird_stub_listening ||
         fail 'The systemd-resolved DNS stub is not listening.'
     timeout 10s getent ahosts "$public_domain" >/dev/null ||
@@ -275,6 +352,14 @@ netbird_setup() (
     interface=${settings[1]}
     owner=${settings[2]}
     upstream=$(netbird_upstream_dns "$interface") || fail 'Could not inspect existing upstream DNS.'
+    if [[ -z $upstream && $target != /run/systemd/resolve/stub-resolv.conf ]]; then
+        netbird_save_resolver_backup "" ||
+            fail 'Could not save the original resolver configuration.'
+        original_link_changed=1
+        netbird_ensure_resolved_upstreams "$interface" ||
+            fail 'No DNS upstream independent of NetBird was found and existing DNS servers could not be preserved.'
+        upstream=$(netbird_upstream_dns "$interface") || fail 'Could not inspect existing upstream DNS.'
+    fi
     [[ -n $upstream ]] || fail 'No DNS upstream independent of NetBird was found.'
     routes=$(netbird_default_routes) || fail 'Could not record the current default routes.'
 
@@ -324,13 +409,15 @@ netbird_setup() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    if [[ $target == /run/systemd/resolve/resolv.conf ]]; then
-        [[ ! -e $state_dir/netbird-resolv.conf && ! -L $state_dir/netbird-resolv.conf ]] ||
-            fail 'A prior resolver backup exists. Run --rollback-dns before trying again.'
-        cp -a -- /etc/resolv.conf "$state_dir/netbird-resolv.conf" || fail 'Could not save the original resolver link.'
+    if [[ $target != /run/systemd/resolve/stub-resolv.conf ]]; then
+        netbird_save_resolver_backup "$upstream" ||
+            fail 'Could not save the original resolver configuration.'
         original_link_changed=1
         info 'Switching to the systemd-resolved stub…'
         set_netbird_resolver_link /run/systemd/resolve/stub-resolv.conf || fail 'Could not select the resolver stub.'
+        netbird_stub_listening || fail 'The systemd-resolved DNS stub is not listening.'
+        timeout 10s getent ahosts "$public_domain" >/dev/null ||
+            fail 'Public DNS stopped resolving after switching to the systemd-resolved stub.'
     fi
 
     if [[ $owner == unowned ]]; then
