@@ -13,7 +13,8 @@ id() { printf 'ubuntu sudo\n'; }
 useradd() { return 99; }
 chpasswd() { return 99; }
 usermod() { return 99; }
-setup_ubuntu_user 3>/dev/null </dev/null | grep -Fq 'Keeping the existing ubuntu account and password.'
+printf 'n\n' > "$state_dir/input"
+(exec 3>/dev/null 7<"$state_dir/input"; read() { case ${!#} in answer) builtin read "$@" <&7 ;; *) builtin read "$@" ;; esac; }; setup_ubuntu_user) | grep -Fq 'Keeping the existing ubuntu account and password.'
 
 command() {
     if [[ $* == '-v ufw' ]]; then return 0; fi
@@ -38,15 +39,15 @@ printf '\n\n' > "$state_dir/input"
 (harden_ssh) | grep -Fq 'already exist'
 [[ ! -e $state_dir/changes ]]
 
-printf '\n192.0.2.0/24\nn\n' > "$state_dir/input"
+printf '\n192.0.2.0/24\n\nn\n' > "$state_dir/input"
 if (harden_ssh) 2>/dev/null; then exit 1; fi
 [[ ! -e $state_dir/changes ]]
 
-printf '\n0.0.0.0/0\ny\n' > "$state_dir/input"
+printf '\n0.0.0.0/0\n' > "$state_dir/input"
 if (harden_ssh) 2>/dev/null; then exit 1; fi
 [[ ! -e $state_dir/changes ]]
 
-printf '\n192.0.2.0/24 192.0.2.0/24\ny\n' > "$state_dir/input"
+printf '\n192.0.2.0/24\n192.0.2.0/24\n\ny\n' > "$state_dir/input"
 (harden_ssh) | grep -Fq 'verify SSH'
 diff -u - "$state_dir/changes" <<'EXPECTED'
 backup before-harden

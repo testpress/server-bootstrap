@@ -21,33 +21,43 @@ setup_hostname() {
 }
 
 setup_ubuntu_user() {
-    local password confirmation groups answer
+    local password confirmation groups answer exists=0
 
     header '[2/5] Ubuntu account' >&3
     if getent passwd ubuntu >/dev/null; then
         groups=$(id -nG ubuntu 2>/dev/null) || fail 'Could not read ubuntu group memberships.'
-        if [[ " $groups " == *' sudo '* ]]; then
-            success 'Keeping the existing ubuntu account and password. Existing users, passwords, sudo memberships, and SSH keys are preserved.'
-            return
+        [[ " $groups " == *' sudo '* ]] ||
+            fail 'The ubuntu account exists but does not have sudo access. Grant sudo access required by Warpgate before running setup.'
+        exists=1
+        info 'Found existing ubuntu sudo account. Existing users, sudo memberships, and SSH keys will be preserved.'
+        printf 'Change the ubuntu password? [y/N] ' >&3
+        if ! IFS= read -r answer <&3; then
+            fail 'Could not read password change confirmation.'
         fi
-        fail 'The ubuntu account exists but does not have sudo access. Grant sudo access required by Warpgate before running setup.'
+        case ${answer,,} in
+            y|yes) ;;
+            *)
+                success 'Keeping the existing ubuntu account and password.'
+                return
+                ;;
+        esac
+    else
+        printf '%s\n' \
+            'No ubuntu account was found.' \
+            'The current Warpgate setup expects an ubuntu sudo account for target access.' \
+            'Existing users, passwords, sudo memberships, and SSH keys will not be changed.' >&3
+        printf 'Create the ubuntu sudo account now? [y/N] ' >&3
+        if ! IFS= read -r answer <&3; then
+            fail 'Could not read account creation confirmation.'
+        fi
+        case ${answer,,} in
+            y|yes) ;;
+            *)
+                info 'Ubuntu account was not created. Exiting before making setup changes.'
+                exit 0
+                ;;
+        esac
     fi
-
-    printf '%s\n' \
-        'No ubuntu account was found.' \
-        'The current Warpgate setup expects an ubuntu sudo account for target access.' \
-        'Existing users, passwords, sudo memberships, and SSH keys will not be changed.' >&3
-    printf 'Create the ubuntu sudo account now? [y/N] ' >&3
-    if ! IFS= read -r answer <&3; then
-        fail 'Could not read account creation confirmation.'
-    fi
-    case ${answer,,} in
-        y|yes) ;;
-        *)
-            info 'Ubuntu account was not created. Exiting before making setup changes.'
-            exit 0
-            ;;
-    esac
 
     printf '%s\n' \
         'Testpress Vault: https://vault.testpress.in' \
@@ -65,11 +75,17 @@ setup_ubuntu_user() {
     [[ -n $password ]] || fail 'Password cannot be empty.'
     [[ $password == "$confirmation" ]] || fail 'Passwords do not match.'
 
-    useradd --create-home --shell /bin/bash ubuntu
+    if (( ! exists )); then
+        useradd --create-home --shell /bin/bash ubuntu
+    fi
     printf 'ubuntu:%s\n' "$password" | chpasswd
     unset password confirmation
-    usermod --append --groups sudo ubuntu
-    success 'The ubuntu account was created with sudo access.'
+    if (( exists )); then
+        success 'The ubuntu password was updated.'
+    else
+        usermod --append --groups sudo ubuntu
+        success 'The ubuntu account was created with sudo access.'
+    fi
 }
 
 offer_setup() {

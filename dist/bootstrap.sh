@@ -1259,13 +1259,29 @@ PY
 
 read_ssh_sources() {
     local -n result=$1
-    local line
-    printf 'Extra permanent SSH source IPs/CIDRs (e.g. office/VPN IP; Enter for none): ' >&3
-    IFS= read -r line <&3 || fail 'Could not read SSH sources.'
-    if [[ -n ${line//[[:space:]]/} ]]; then
-        line=$(normalize_source_list no-any "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
-    fi
-    read -r -a result <<< "$line"
+    local line normalized source
+    local -A seen=()
+    result=()
+    printf '\nExtra permanent SSH source IPs or CIDRs (optional, e.g. office or VPN IP):\n' >&3
+    printf '  Enter one per line (space-separated also works). Press Enter on a blank line when done.\n' >&3
+    while :; do
+        printf 'SSH source IP/CIDR (Enter when done): ' >&3
+        IFS= read -r line <&3 || fail 'Could not read SSH sources.'
+        [[ -z ${line//[[:space:]]/} ]] && break
+        if ! normalized=$(normalize_source_list no-any "$line" 2>/dev/null); then
+            warn 'Invalid source. Use an IPv4/IPv6 address or canonical CIDR narrower than /0 (or press Enter when done).' >&3
+            continue
+        fi
+        for source in $normalized; do
+            if [[ -n ${seen[$source]:-} ]]; then
+                printf '  Already added: %s\n' "$source" >&3
+            else
+                seen[$source]=1
+                result+=("$source")
+                printf '  Added: %s\n' "$source" >&3
+            fi
+        done
+    done
 }
 
 confirm_firewall_plan() {
@@ -1276,7 +1292,7 @@ confirm_firewall_plan() {
 }
 
 show_listener_inventory() {
-    local proto flags
+    local proto flags docker_ports
     header 'Current network listeners' >&3
     if command -v ss >/dev/null; then
         for proto in tcp udp; do
@@ -1308,7 +1324,6 @@ show_listener_inventory() {
     fi
     printf '\nDocker-published ports (Docker can bypass UFW for published ports):\n' >&3
     if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-        local docker_ports
         docker_ports=$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' '
             NF==2 && $2 != "" {
                 n=split($2, parts, ", ")
@@ -1337,44 +1352,67 @@ show_listener_inventory() {
 
 read_service_allow_rules() {
     local -n rules_ref=$1
-    local selection token proto port source_spec normalized source item
+    local selection token proto port source_spec normalized source key
+    local -A seen=()
     rules_ref=()
-    printf 'Ports to allow through UFW (e.g. 8080/tcp 53/udp; comma/space-separated; Enter for none): ' >&3
-    IFS= read -r selection <&3 || fail 'Could not read service selection.'
-    [[ -z ${selection//[[:space:]]/} ]] && return 0
-    selection=${selection//,/ }
-    for token in $selection; do
-        proto=tcp
-        port=$token
-        if [[ $token == */* ]]; then
-            if [[ ${token%%/*} =~ ^[0-9]+$ ]]; then
-                port=${token%%/*}
-                proto=${token#*/}
-            else
-                proto=${token%%/*}
-                port=${token#*/}
+    printf '\nExtra services/ports to allow through UFW (optional):\n' >&3
+    printf '  Loopback ports are local-only; only add non-loopback ports you need reachable externally.\n' >&3
+    printf '  Enter one port/proto per line (e.g. 8080/tcp or 53/udp; defaults to tcp). Press Enter on a blank line when done.\n' >&3
+    while :; do
+        printf 'Port/proto (Enter when done): ' >&3
+        IFS= read -r selection <&3 || fail 'Could not read service selection.'
+        [[ -z ${selection//[[:space:]]/} ]] && break
+        selection=${selection//,/ }
+        for token in $selection; do
+            proto=tcp
+            port=$token
+            if [[ $token == */* ]]; then
+                if [[ ${token%%/*} =~ ^[0-9]+$ ]]; then
+                    port=${token%%/*}
+                    proto=${token#*/}
+                else
+                    proto=${token%%/*}
+                    port=${token#*/}
+                fi
             fi
-        fi
-        proto=${proto,,}
-        [[ $proto == tcp || $proto == udp ]] || fail "Invalid protocol in selection: $token"
-        valid_port "$port" || fail "Invalid port in selection: $token"
-        printf 'Allowed source IPs/CIDRs for %s/%s (space-separated, or "any" for unrestricted access; Enter cancels): ' "$proto" "$port" >&3
-        IFS= read -r source_spec <&3 || fail 'Could not read allowed sources.'
-        [[ -n ${source_spec//[[:space:]]/} ]] || fail "No sources specified for ${proto}/${port}."
-        normalized=$(normalize_source_list allow-any "$source_spec") || fail "Invalid source for ${proto}/${port}. Use IP/CIDR or \"any\"."
-        for source in $normalized; do
-            rules_ref+=("$proto|$port|$source")
+            proto=${proto,,}
+            if [[ $proto != tcp && $proto != udp ]] || ! valid_port "$port"; then
+                warn "Invalid port/proto: $token (use e.g. 8080/tcp or 53/udp)." >&3
+                continue
+            fi
+            printf '  Allowed sources for %s/%s (one IP/CIDR per line, or "any" for open access; Enter when done):\n' "$proto" "$port" >&3
+            local -a port_sources=()
+            while :; do
+                printf '  Source for %s/%s (Enter when done): ' "$proto" "$port" >&3
+                IFS= read -r source_spec <&3 || fail 'Could not read allowed sources.'
+                [[ -z ${source_spec//[[:space:]]/} ]] && break
+                if ! normalized=$(normalize_source_list allow-any "$source_spec" 2>/dev/null); then
+                    warn "Invalid source for ${proto}/${port}. Use an IP/CIDR or \"any\" (or press Enter when done)." >&3
+                    continue
+                fi
+                for source in $normalized; do
+                    port_sources+=("$source")
+                done
+                if [[ $normalized == '0.0.0.0/0 ::/0' ]]; then
+                    printf '    Added: %s/%s from any (0.0.0.0/0 and ::/0)\n' "$proto" "$port" >&3
+                    break
+                fi
+                printf '    Added: %s\n' "$normalized" >&3
+            done
+            if (( ${#port_sources[@]} == 0 )); then
+                printf '  Skipped %s/%s (no sources entered).\n' "$proto" "$port" >&3
+                continue
+            fi
+            normalized=$(normalize_source_list allow-any "${port_sources[*]}") || continue
+            for source in $normalized; do
+                key="$proto|$port|$source"
+                if [[ -z ${seen[$key]:-} ]]; then
+                    seen[$key]=1
+                    rules_ref+=("$key")
+                fi
+            done
         done
     done
-    local -A seen=()
-    local -a deduped=()
-    for item in "${rules_ref[@]}"; do
-        if [[ -z ${seen[$item]:-} ]]; then
-            seen[$item]=1
-            deduped+=("$item")
-        fi
-    done
-    rules_ref=("${deduped[@]}")
 }
 
 require_ufw_ownership() {
@@ -1595,7 +1633,6 @@ stage_ssh() {
         printf '.\n' >&3
     fi
     read_ssh_sources sources
-    printf '\nOther services: loopback listeners are local-only; non-loopback ports above will be blocked unless allowed here.\n' >&3
     read_service_allow_rules service_rules
 
     planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
@@ -1630,7 +1667,7 @@ stage_ssh() {
     local -A has_any=() has_specific=()
     for item in "${planned[@]}"; do
         IFS='|' read -r proto svc_port source comment kind label <<< "$item"
-        if [[ $source == 0.0.0.0/0 ]]; then
+        if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
             has_any["$proto|$svc_port"]=1
         else
             has_specific["$proto|$svc_port"]=1
@@ -1861,33 +1898,43 @@ initialize() {
   }
 
   setup_ubuntu_user() {
-      local password confirmation groups answer
+      local password confirmation groups answer exists=0
 
       header '[2/5] Ubuntu account' >&3
       if getent passwd ubuntu >/dev/null; then
           groups=$(id -nG ubuntu 2>/dev/null) || fail 'Could not read ubuntu group memberships.'
-          if [[ " $groups " == *' sudo '* ]]; then
-              success 'Keeping the existing ubuntu account and password. Existing users, passwords, sudo memberships, and SSH keys are preserved.'
-              return
+          [[ " $groups " == *' sudo '* ]] ||
+              fail 'The ubuntu account exists but does not have sudo access. Grant sudo access required by Warpgate before running setup.'
+          exists=1
+          info 'Found existing ubuntu sudo account. Existing users, sudo memberships, and SSH keys will be preserved.'
+          printf 'Change the ubuntu password? [y/N] ' >&3
+          if ! IFS= read -r answer <&3; then
+              fail 'Could not read password change confirmation.'
           fi
-          fail 'The ubuntu account exists but does not have sudo access. Grant sudo access required by Warpgate before running setup.'
+          case ${answer,,} in
+              y|yes) ;;
+              *)
+                  success 'Keeping the existing ubuntu account and password.'
+                  return
+                  ;;
+          esac
+      else
+          printf '%s\n' \
+              'No ubuntu account was found.' \
+              'The current Warpgate setup expects an ubuntu sudo account for target access.' \
+              'Existing users, passwords, sudo memberships, and SSH keys will not be changed.' >&3
+          printf 'Create the ubuntu sudo account now? [y/N] ' >&3
+          if ! IFS= read -r answer <&3; then
+              fail 'Could not read account creation confirmation.'
+          fi
+          case ${answer,,} in
+              y|yes) ;;
+              *)
+                  info 'Ubuntu account was not created. Exiting before making setup changes.'
+                  exit 0
+                  ;;
+          esac
       fi
-
-      printf '%s\n' \
-          'No ubuntu account was found.' \
-          'The current Warpgate setup expects an ubuntu sudo account for target access.' \
-          'Existing users, passwords, sudo memberships, and SSH keys will not be changed.' >&3
-      printf 'Create the ubuntu sudo account now? [y/N] ' >&3
-      if ! IFS= read -r answer <&3; then
-          fail 'Could not read account creation confirmation.'
-      fi
-      case ${answer,,} in
-          y|yes) ;;
-          *)
-              info 'Ubuntu account was not created. Exiting before making setup changes.'
-              exit 0
-              ;;
-      esac
 
       printf '%s\n' \
           'Testpress Vault: https://vault.testpress.in' \
@@ -1905,11 +1952,17 @@ initialize() {
       [[ -n $password ]] || fail 'Password cannot be empty.'
       [[ $password == "$confirmation" ]] || fail 'Passwords do not match.'
 
-      useradd --create-home --shell /bin/bash ubuntu
+      if (( ! exists )); then
+          useradd --create-home --shell /bin/bash ubuntu
+      fi
       printf 'ubuntu:%s\n' "$password" | chpasswd
       unset password confirmation
-      usermod --append --groups sudo ubuntu
-      success 'The ubuntu account was created with sudo access.'
+      if (( exists )); then
+          success 'The ubuntu password was updated.'
+      else
+          usermod --append --groups sudo ubuntu
+          success 'The ubuntu account was created with sudo access.'
+      fi
   }
 
   offer_setup() {

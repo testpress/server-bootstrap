@@ -161,7 +161,6 @@ stage_ssh() {
         printf '.\n' >&3
     fi
     read_ssh_sources sources
-    printf '\nOther services: loopback listeners are local-only; non-loopback ports above will be blocked unless allowed here.\n' >&3
     read_service_allow_rules service_rules
 
     planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
@@ -196,7 +195,7 @@ stage_ssh() {
     local -A has_any=() has_specific=()
     for item in "${planned[@]}"; do
         IFS='|' read -r proto svc_port source comment kind label <<< "$item"
-        if [[ $source == 0.0.0.0/0 ]]; then
+        if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
             has_any["$proto|$svc_port"]=1
         else
             has_specific["$proto|$svc_port"]=1

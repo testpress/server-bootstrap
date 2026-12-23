@@ -34,13 +34,23 @@ useradd() { printf 'useradd %s\n' "$*" >> "$changes"; }
 chpasswd() { printf 'chpasswd\n' >> "$changes"; }
 usermod() { printf 'usermod %s\n' "$*" >> "$changes"; }
 
-# Existing hari admin + existing ubuntu sudo account: preserve everything.
+# Existing hari admin + existing ubuntu sudo account, decline password change: preserve everything.
 accounts='hari ubuntu'
 ubuntu_groups='ubuntu sudo'
-printf '' > "$work/input"
-output=$(open_terminal; setup_ubuntu_user 3>&1) || true
+printf 'n\n' > "$work/input"
+output=$(open_terminal; setup_ubuntu_user 3>&1)
+printf '%s\n' "$output" | grep -Fq 'Change the ubuntu password? [y/N]'
 printf '%s\n' "$output" | grep -Fq 'Keeping the existing ubuntu account and password.'
 [[ ! -s $changes ]]
+
+# Existing ubuntu sudo account, accept password change: run chpasswd only.
+printf 'y\nnewsecret\nnewsecret\n' > "$work/input"
+output=$(open_terminal; setup_ubuntu_user 3>/dev/null)
+printf '%s\n' "$output" | grep -Fq 'The ubuntu password was updated.'
+diff -u - "$changes" <<'EXPECTED'
+chpasswd
+EXPECTED
+: > "$changes"
 
 # No ubuntu account, decline creation: clean exit, no changes.
 accounts=hari
@@ -126,7 +136,7 @@ fi
 [[ ! -s $changes ]]
 
 # Accept plan: SSH + selected services, deduped rules, backup and rules before enabling.
-printf '192.0.2.0/24 192.0.2.0/24\n8080/tcp,53/udp\n203.0.113.0/24 any\n192.0.2.15 any\ny\n' > "$work/input"
+printf '192.0.2.0/24\n192.0.2.0/24\ninvalid-ip\n\n8080/tcp\n203.0.113.0/24\nany\n53/udp\n192.0.2.15\nany\n\ny\n' > "$work/input"
 (open_terminal; stage_ssh 192.0.2.15 10.0.0.2 22 'Test') > "$work/tty"
 env grep -Fq 'Enable UFW with default deny incoming' "$work/tty"
 env grep -Fq 'Allow TCP 22 from 46.62.209.94 (Warpgate SSH, permanent)' "$work/tty"
