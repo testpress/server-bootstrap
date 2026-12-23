@@ -153,7 +153,15 @@ stage_ssh() {
     require_pristine_ufw
     show_listener_inventory
 
+    printf '\nFirewall setup will enable UFW (deny incoming, allow outgoing).\n' >&3
+    printf 'SSH access from Warpgate (%s) is always allowed' "$warpgate_source" >&3
+    if [[ -n $setup_source && $setup_source != "$warpgate_source" ]]; then
+        printf '; your current IP (%s) is allowed temporarily until --finalize-ssh.\n' "$setup_source" >&3
+    else
+        printf '.\n' >&3
+    fi
     read_ssh_sources sources
+    printf '\nOther services: loopback listeners are local-only; non-loopback ports above will be blocked unless allowed here.\n' >&3
     read_service_allow_rules service_rules
 
     planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")

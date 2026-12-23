@@ -1260,7 +1260,7 @@ PY
 read_ssh_sources() {
     local -n result=$1
     local line
-    printf 'Additional permanent SSH source IPs or CIDRs (space-separated, Enter for none): ' >&3
+    printf 'Extra permanent SSH source IPs/CIDRs (e.g. office/VPN IP; Enter for none): ' >&3
     IFS= read -r line <&3 || fail 'Could not read SSH sources.'
     if [[ -n ${line//[[:space:]]/} ]]; then
         line=$(normalize_source_list no-any "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
@@ -1308,7 +1308,8 @@ show_listener_inventory() {
     fi
     printf '\nDocker-published ports (Docker can bypass UFW for published ports):\n' >&3
     if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-        docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' '
+        local docker_ports
+        docker_ports=$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' '
             NF==2 && $2 != "" {
                 n=split($2, parts, ", ")
                 for(i=1;i<=n;i++) {
@@ -1323,18 +1324,22 @@ show_listener_inventory() {
                     if (bind == "") bind="0.0.0.0"
                     printf "  %-5s %-6s %-25s %s\n", pp[2], pp[1], bind, $1
                 }
-            }' >&3 || true
+            }') || true
+        if [[ -n $docker_ports ]]; then
+            printf '%s\n' "$docker_ports" >&3
+        else
+            printf '  (none)\n' >&3
+        fi
     else
         printf '  (none detected / Docker unavailable)\n' >&3
     fi
-    printf 'Note: loopback-only listeners are not externally reachable. Services bound to all interfaces/specific external addresses may need explicit allow rules.\n' >&3
 }
 
 read_service_allow_rules() {
     local -n rules_ref=$1
     local selection token proto port source_spec normalized source item
     rules_ref=()
-    printf 'Services/ports to keep reachable (port/proto, e.g. 8080/tcp or 53/udp; comma/space-separated; Enter for none): ' >&3
+    printf 'Ports to allow through UFW (e.g. 8080/tcp 53/udp; comma/space-separated; Enter for none): ' >&3
     IFS= read -r selection <&3 || fail 'Could not read service selection.'
     [[ -z ${selection//[[:space:]]/} ]] && return 0
     selection=${selection//,/ }
@@ -1582,7 +1587,15 @@ stage_ssh() {
     require_pristine_ufw
     show_listener_inventory
 
+    printf '\nFirewall setup will enable UFW (deny incoming, allow outgoing).\n' >&3
+    printf 'SSH access from Warpgate (%s) is always allowed' "$warpgate_source" >&3
+    if [[ -n $setup_source && $setup_source != "$warpgate_source" ]]; then
+        printf '; your current IP (%s) is allowed temporarily until --finalize-ssh.\n' "$setup_source" >&3
+    else
+        printf '.\n' >&3
+    fi
     read_ssh_sources sources
+    printf '\nOther services: loopback listeners are local-only; non-loopback ports above will be blocked unless allowed here.\n' >&3
     read_service_allow_rules service_rules
 
     planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
@@ -1830,7 +1843,7 @@ initialize() {
 
       current=$(hostnamectl --static)
       header '[1/5] Hostname' >&3
-      printf 'Hostname [%s]: ' "$current" >&3
+      printf 'Hostname (Enter to keep %s): ' "$current" >&3
       IFS= read -r requested <&3 || fail 'Could not read hostname.'
       requested=${requested:-$current}
 

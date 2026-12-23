@@ -3,7 +3,7 @@ setup_hostname() {
 
     current=$(hostnamectl --static)
     header '[1/5] Hostname' >&3
-    printf 'Hostname [%s]: ' "$current" >&3
+    printf 'Hostname (Enter to keep %s): ' "$current" >&3
     IFS= read -r requested <&3 || fail 'Could not read hostname.'
     requested=${requested:-$current}
 
