@@ -1,3 +1,10 @@
+is_testpress_netbird_management() {
+    case $1 in
+        https://netbird.testpress.in|https://netbird.testpress.in:443|https://netbird.testpress.in/|https://netbird.testpress.in:443/) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 netbird_command() {
     # NetBird uses SUDO_USER to select a user profile. Run as the root service identity.
     timeout 45s env -i PATH="$PATH" HOME=/root netbird "$@"
@@ -366,14 +373,15 @@ netbird_setup() (
     status=$(netbird_status) || fail 'Could not read NetBird daemon status.'
     mapfile -t connection <<< "$status"
     stage=${connection[0]}
-    case ${settings[0]} in
-        "$management"|"$management:443"|"$management/"|"$management:443/") ;;
-        ''|https://api.netbird.io|https://api.netbird.io:443)
-            [[ $stage == NeedsLogin && -z ${connection[2]} ]] ||
-                fail 'NetBird is configured for another management server. The existing connection was preserved.'
-            ;;
-        *) fail 'NetBird is configured for another management server. The existing connection was preserved.' ;;
-    esac
+    if ! is_testpress_netbird_management "${settings[0]}"; then
+        case ${settings[0]} in
+            ''|https://api.netbird.io|https://api.netbird.io:443)
+                [[ $stage == NeedsLogin && -z ${connection[2]} ]] ||
+                    fail 'NetBird is configured for another management server. The existing connection was preserved.'
+                ;;
+            *) fail 'NetBird is configured for another management server. The existing connection was preserved.' ;;
+        esac
+    fi
 
     case $stage in
         Connected)
@@ -461,10 +469,8 @@ netbird_setup() (
     [[ ${connection[0]} == Connected && -n ${connection[2]} && ${connection[3]} == ssh-disabled ]] &&
         systemctl is-active --quiet netbird.service ||
         fail 'NetBird is not fully connected with an assigned address and SSH disabled.'
-    case ${connection[1]} in
-        "$management"|"$management:443"|"$management/"|"$management:443/") ;;
-        *) fail 'The connected management server is not the Testpress instance.' ;;
-    esac
+    is_testpress_netbird_management "${connection[1]}" ||
+        fail 'The connected management server is not the Testpress instance.'
     netbird_dns_is_scoped "$interface" ||
         fail 'Expected only netbird.selfhosted and NetBird overlay reverse zones on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
     [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||

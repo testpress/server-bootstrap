@@ -45,13 +45,14 @@ run_with_sudo() {
     {
         printf '%s\n' 'set +x' 'set -euo pipefail'
         printf 'TERM=%q\nNO_COLOR=%q\n' "${TERM:-}" "${NO_COLOR:-}"
-        declare -p state_dir
+        declare -p state_dir warpgate_source warpgate_key
         declare -f fail open_terminal colors_enabled paint inline_bold print_in_color cyan_bold \
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
-            read_setup_connection enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
+            read_setup_connection read_ssh_sources confirm_firewall_plan require_ufw_ownership \
+            enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
         if [[ $entry == bootstrap && $mode == --setup ]]; then
-            declare -f netbird_command install_netbird netbird_profile_settings netbird_status \
+            declare -f is_testpress_netbird_management netbird_command install_netbird netbird_profile_settings netbird_status \
                 netbird_resolver_target netbird_stub_listening netbird_resolved_dropin netbird_resolv_conf_nameservers \
                 netbird_ensure_resolved_upstreams set_netbird_resolver_link restore_netbird_resolver \
                 netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \

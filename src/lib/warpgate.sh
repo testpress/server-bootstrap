@@ -130,45 +130,65 @@ read_setup_connection() {
     settings=("$client" "$target" "$port")
 }
 
+require_pristine_ufw() {
+    local status rules
+    require_ufw_ownership
+    if command -v ufw >/dev/null; then
+        status=$(LC_ALL=C ufw status) || fail 'Could not read UFW status.'
+        rules=$(LC_ALL=C ufw show added) || fail 'Could not read UFW rules.'
+        [[ $status == 'Status: inactive' && ! $rules =~ (^|$'\n')ufw[[:blank:]] ]] ||
+            fail 'UFW already has a policy. Use bootstrap.sh --harden to add SSH allows to active UFW.'
+        grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
+    fi
+}
+
 stage_ssh() {
     local setup_source=$1 target=$2 port=$3
-    local bastion=46.62.209.94
-    local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
+    local source
+    local -a sources
     header "${4:-Warpgate and firewall}" >&3
-    [[ $setup_source != "$bastion" ]] || setup_source=
 
-    printf '%s\n' "$key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
+    printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
     [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
+    require_pristine_ufw
+    read_ssh_sources sources
+    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
+    printf 'Allow TCP %s from Warpgate (%s).\n' "$port" "$warpgate_source" >&3
+    for source in "${sources[@]}"; do
+        [[ $source != "$warpgate_source" ]] || continue
+        printf 'Allow TCP %s permanently from %s.\n' "$port" "$source" >&3
+    done
+    if [[ -n $setup_source && $setup_source != "$warpgate_source" && " ${sources[*]} " != *" $setup_source "* ]]; then
+        printf 'Allow TCP %s temporarily from %s.\n' "$port" "$setup_source" >&3
+    else
+        setup_source=
+    fi
+    confirm_firewall_plan before-setup || fail 'Firewall changes declined.'
 
     command -v ufw >/dev/null || apt-get install -y ufw
-    local status rules
-    status=$(LC_ALL=C ufw status)
-    rules=$(LC_ALL=C ufw show added)
-    [[ $status == 'Status: inactive' && ! $rules =~ (^|$'\n')ufw[[:blank:]] ]] ||
-        fail 'UFW already has a policy. Review it manually before bootstrapping.'
-    grep -qx 'IPV6=yes' /etc/default/ufw ||
-        fail 'Enable IPv6 handling in UFW before bootstrapping.'
-    if systemctl is-active --quiet nftables.service || systemctl is-enabled --quiet nftables.service; then
-        fail 'Standalone nftables is active or enabled. Review firewall ownership first.'
-    fi
+    grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
 
-    enroll_warpgate_key "$bastion" "$key"
+    enroll_warpgate_key "$warpgate_source" "$warpgate_key"
     record_step warpgate-key-enrolled
     backup_ufw before-setup
     apply_ufw default deny incoming
     apply_ufw default allow outgoing
-    apply_ufw allow from "$bastion" to any port "$port" proto tcp comment server-bootstrap-warpgate
+    apply_ufw allow from "$warpgate_source" to any port "$port" proto tcp comment server-bootstrap-warpgate
+    for source in "${sources[@]}"; do
+        [[ $source != "$warpgate_source" ]] || continue
+        apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
+    done
     if [[ -n $setup_source ]]; then
         apply_ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
     fi
     apply_ufw --force enable
-    printf '%s\n' "$bastion" "$setup_source" "$port" "$target" > "$state_dir/pending"
+    printf '%s\n' "$warpgate_source" "$setup_source" "$port" "$target" > "$state_dir/pending"
     record_step ufw-staged
 }
 
 finalize_ssh() {
     local connection=$1 client client_port target target_port
-    local setup_source port answer step
+    local setup_source port answer step rules rule_number
     local -a pending
     for step in warpgate-key-enrolled ufw-staged; do
         if [[ ! -f $state_dir/steps.log ]] || ! grep -Fxq -- "$step" "$state_dir/steps.log"; then
@@ -192,13 +212,29 @@ finalize_ssh() {
             fail 'Wait for the SSH rollback from the older bootstrap run to finish before retrying.'
         fi
         printf 'Setup temporarily allowed direct SSH from your setup IP %s (TCP port %s).\n' "$setup_source" "$port" >&3
-        warn 'Press Enter to remove the temporary SSH rule.' >&3
-        printf 'Press Ctrl+C to leave access as it is.\n> ' >&3
-        if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
+        warn 'Remove the temporary SSH rule? [y/N]' >&3
+        printf '> ' >&3
+        if ! IFS= read -r answer <&3 || [[ ${answer,,} != y && ${answer,,} != yes ]]; then
             fail 'Temporary SSH rule was not removed.'
         fi
-        backup_ufw before-finalize
-        ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
+        rules=$(LC_ALL=C ufw status numbered) || fail 'Could not read numbered UFW rules.'
+        rule_number=$(awk -v rule="$port/tcp ALLOW IN $setup_source # server-bootstrap-temporary" '
+            /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ {
+                number = $0
+                sub(/\].*/, "", number)
+                gsub(/[^0-9]/, "", number)
+                sub(/^[^]]*\][[:space:]]*/, "")
+                $1 = $1
+                if ($0 == rule) { print number; count++ }
+            }
+            END { if (count > 1) exit 1 }
+        ' <<< "$rules") || fail 'Multiple matching temporary rules. Review numbered UFW rules.'
+        if [[ -n $rule_number ]]; then
+            backup_ufw before-finalize
+            apply_ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
+        else
+            warn 'The bootstrap-owned temporary rule is absent. Existing rules were preserved.'
+        fi
     else
         printf 'No temporary SSH rule to remove.\n' >&3
     fi

@@ -163,6 +163,13 @@ paint() {
 
 inline_bold() { paint 1 "$1"; }
 
+is_testpress_netbird_management() {
+    case $1 in
+        https://netbird.testpress.in|https://netbird.testpress.in:443|https://netbird.testpress.in/|https://netbird.testpress.in:443/) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 netbird_command() {
     # NetBird uses SUDO_USER to select a user profile. Run as the root service identity.
     timeout 45s env -i PATH="$PATH" HOME=/root netbird "$@"
@@ -531,14 +538,15 @@ netbird_setup() (
     status=$(netbird_status) || fail 'Could not read NetBird daemon status.'
     mapfile -t connection <<< "$status"
     stage=${connection[0]}
-    case ${settings[0]} in
-        "$management"|"$management:443"|"$management/"|"$management:443/") ;;
-        ''|https://api.netbird.io|https://api.netbird.io:443)
-            [[ $stage == NeedsLogin && -z ${connection[2]} ]] ||
-                fail 'NetBird is configured for another management server. The existing connection was preserved.'
-            ;;
-        *) fail 'NetBird is configured for another management server. The existing connection was preserved.' ;;
-    esac
+    if ! is_testpress_netbird_management "${settings[0]}"; then
+        case ${settings[0]} in
+            ''|https://api.netbird.io|https://api.netbird.io:443)
+                [[ $stage == NeedsLogin && -z ${connection[2]} ]] ||
+                    fail 'NetBird is configured for another management server. The existing connection was preserved.'
+                ;;
+            *) fail 'NetBird is configured for another management server. The existing connection was preserved.' ;;
+        esac
+    fi
 
     case $stage in
         Connected)
@@ -626,10 +634,8 @@ netbird_setup() (
     [[ ${connection[0]} == Connected && -n ${connection[2]} && ${connection[3]} == ssh-disabled ]] &&
         systemctl is-active --quiet netbird.service ||
         fail 'NetBird is not fully connected with an assigned address and SSH disabled.'
-    case ${connection[1]} in
-        "$management"|"$management:443"|"$management/"|"$management:443/") ;;
-        *) fail 'The connected management server is not the Testpress instance.' ;;
-    esac
+    is_testpress_netbird_management "${connection[1]}" ||
+        fail 'The connected management server is not the Testpress instance.'
     netbird_dns_is_scoped "$interface" ||
         fail 'Expected only netbird.selfhosted and NetBird overlay reverse zones on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
     [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||
@@ -794,6 +800,131 @@ kv_line() {
     printf '\n'
 }
 
+audit_result() {
+    local check=$1 status=$2
+    if [[ $format == prometheus ]]; then
+        printf 'server_bootstrap_security_audit{check="%s",status="%s"} 1\n' "$check" "$status"
+    else
+        printf '%-28s %s\n' "$check" "$status"
+    fi
+}
+
+audit_lynis() {
+    local status=0 report=/var/log/lynis-report.dat
+    if ! command -v lynis >/dev/null; then
+        audit_result lynis missing
+        return
+    fi
+    lynis audit system --quick --report-file "$report" >&2 || status=$?
+    case $status in
+        0|78)
+            if (( status == 78 )) || grep -Fq 'warning[]=' "$report"; then
+                audit_result lynis warning
+            else
+                audit_result lynis completed
+            fi
+            ;;
+        *)
+            audit_result lynis error
+            return 1
+            ;;
+    esac
+}
+
+audit_docker_bench() {
+    local bench
+    if ! command -v docker >/dev/null; then
+        audit_result docker_bench not_applicable
+    elif ! bench=$(command -v docker-bench-security.sh); then
+        audit_result docker_bench missing
+    elif env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+        "$bench" -l "$report_dir/docker-bench" >&2; then
+        audit_result docker_bench completed
+    else
+        audit_result docker_bench error
+        return 1
+    fi
+}
+
+audit_netbird() {
+    local profile status
+    local -a config connection
+    if ! command -v netbird >/dev/null; then
+        audit_result netbird missing
+        return
+    fi
+    if ! profile=$(netbird_profile_settings) || ! status=$(netbird_status); then
+        audit_result netbird error
+        return 1
+    fi
+    mapfile -t config <<< "$profile"
+    mapfile -t connection <<< "$status"
+    if is_testpress_netbird_management "${config[0]:-}" &&
+        is_testpress_netbird_management "${connection[1]:-}" &&
+        [[ ${config[3]:-} == ready && ${connection[0]:-} == Connected &&
+        -n ${connection[2]:-} && ${connection[3]:-} == ssh-disabled ]] &&
+        [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] &&
+        netbird_dns_is_scoped "${config[1]}" >/dev/null 2>&1; then
+        audit_result netbird pass
+    else
+        audit_result netbird warning
+    fi
+}
+
+audit_testpress_firewall() {
+    local port=$1 rules groups home
+    if ! command -v ufw >/dev/null; then
+        audit_result ufw missing
+    elif ! rules=$(LC_ALL=C ufw status); then
+        audit_result ufw error
+        return 1
+    elif grep -Fxq 'Status: active' <<< "$rules" && grep -Fxq 'IPV6=yes' /etc/default/ufw &&
+        systemctl is-enabled --quiet ufw.service && (require_ufw_ownership) 2>/dev/null; then
+        audit_result ufw pass
+    else
+        audit_result ufw warning
+    fi
+
+    if grep -Fxq 'Status: active' <<< "${rules:-}" && ufw_has_ssh_allow "$rules" "$warpgate_source" "$port"; then
+        audit_result warpgate_ssh_allow pass
+    else
+        audit_result warpgate_ssh_allow warning
+    fi
+    if groups=$(id -nG ubuntu 2>/dev/null) && [[ " $groups " == *' sudo '* ]] &&
+        home=$(getent passwd ubuntu | cut -d: -f6) && [[ $home == /* && $home != / ]] &&
+        runuser -u ubuntu -- grep -Fxq -- "from=\"$warpgate_source\" $warpgate_key warpgate" \
+            "$home/.ssh/authorized_keys" 2>/dev/null; then
+        audit_result warpgate_account_key pass
+    else
+        audit_result warpgate_account_key warning
+    fi
+    if command -v ufw >/dev/null && node_exporter_firewall_ready 65.21.236.56; then
+        audit_result monitoring_firewall pass
+    else
+        audit_result monitoring_firewall warning
+    fi
+}
+
+security_audit() (
+    local format=$1 port=$2 report_dir=/var/log/server-bootstrap-audit failed=0
+    require_root
+    valid_port "$port" || fail 'Invalid SSH port.'
+    umask 077
+    install -d -m 0700 "$report_dir" || fail 'Could not prepare the audit report directory.'
+    exec 4>"$report_dir/lock"
+    flock -n 4 || fail 'Another security audit is running.'
+
+    if [[ $format == prometheus ]]; then
+        printf '# HELP server_bootstrap_security_audit Latest result of a server security check.\n'
+        printf '# TYPE server_bootstrap_security_audit gauge\n'
+    fi
+    audit_lynis || failed=1
+    audit_docker_bench || failed=1
+    audit_testpress_firewall "$port" || failed=1
+    audit_netbird || failed=1
+    return "$failed"
+)
+
 state_dir=/var/lib/server-bootstrap
 
 open_terminal() {
@@ -841,13 +972,14 @@ run_with_sudo() {
     {
         printf '%s\n' 'set +x' 'set -euo pipefail'
         printf 'TERM=%q\nNO_COLOR=%q\n' "${TERM:-}" "${NO_COLOR:-}"
-        declare -p state_dir
+        declare -p state_dir warpgate_source warpgate_key
         declare -f fail open_terminal colors_enabled paint inline_bold print_in_color cyan_bold \
             info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
-            read_setup_connection enroll_warpgate_key apply_ufw backup_ufw stage_ssh print_warpgate_setup \
+            read_setup_connection read_ssh_sources confirm_firewall_plan require_ufw_ownership \
+            enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
             finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
         if [[ $entry == bootstrap && $mode == --setup ]]; then
-            declare -f netbird_command install_netbird netbird_profile_settings netbird_status \
+            declare -f is_testpress_netbird_management netbird_command install_netbird netbird_profile_settings netbird_status \
                 netbird_resolver_target netbird_stub_listening netbird_resolved_dropin netbird_resolv_conf_nameservers \
                 netbird_ensure_resolved_upstreams set_netbird_resolver_link restore_netbird_resolver \
                 netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
@@ -860,17 +992,108 @@ run_with_sudo() {
 
 setup_mode() {
     local flag selected=
-    for flag in --setup --status --finalize-ssh; do
+    for flag in --setup --audit --harden --status --finalize-ssh; do
         if [[ -n ${args[$flag]:-} ]]; then
-            [[ -z $selected ]] || fail 'Choose only one of --setup, --status, or --finalize-ssh.'
+            [[ -z $selected ]] || fail 'Choose only one operation.'
             selected=$flag
         fi
     done
 
-    if [[ -n ${args[ssh_connection]+x} && -z $selected ]]; then
+    if [[ -n ${args[ssh_connection]+x} && $selected != --setup && $selected != --finalize-ssh ]]; then
         fail 'Specify --setup or --finalize-ssh when passing SSH connection details.'
     fi
     printf '%s\n' "${selected:---setup}"
+}
+
+warpgate_source=46.62.209.94
+warpgate_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
+
+read_ssh_sources() {
+    local -n result=$1
+    local line
+    printf 'Additional permanent SSH source IPs or CIDRs (space-separated, Enter for none): ' >&3
+    IFS= read -r line <&3 || fail 'Could not read SSH sources.'
+    line=$(python3 -c '
+import ipaddress
+import sys
+
+sources = {}
+for value in sys.argv[1].split():
+    try:
+        if "%" in value:
+            raise ValueError()
+        network = ipaddress.ip_network(value)
+        if network.prefixlen == 0:
+            raise ValueError()
+        source = network.network_address if network.prefixlen == network.max_prefixlen else network
+        sources[str(source)] = None
+    except ValueError:
+        sys.exit(f"Invalid SSH source: {value}")
+print(" ".join(sources))
+' "$line") || fail 'Use individual IPv4 or IPv6 addresses or canonical CIDRs narrower than /0.'
+    read -r -a result <<< "$line"
+}
+
+confirm_firewall_plan() {
+    local phase=$1 answer
+    printf 'A UFW backup will be saved under %s/ufw-%s-*.\n' "$state_dir" "$phase" >&3
+    printf 'Apply the firewall changes shown above? [y/N] ' >&3
+    IFS= read -r answer <&3 && [[ ${answer,,} == y || ${answer,,} == yes ]]
+}
+
+require_ufw_ownership() {
+    if systemctl is-active --quiet nftables.service || systemctl is-enabled --quiet nftables.service; then
+        fail 'Standalone nftables is active or enabled. Review firewall ownership first.'
+    fi
+}
+
+ufw_has_ssh_allow() {
+    local rules=$1 source=$2 port=$3
+    awk -v source="$source" -v port="$port" '
+        { sub(/ #.*/, ""); $1 = $1 }
+        $0 == port "/tcp ALLOW IN " source { found = 1 }
+        END { exit !found }
+    ' <<< "$rules"
+}
+
+harden_ssh() {
+    local port answer rules source
+    local -a sources missing=()
+    [[ ! -e $state_dir/pending ]] || fail 'Finish pending SSH setup before adding permanent firewall rules.'
+    open_terminal
+    require_ufw_ownership
+    command -v ufw >/dev/null || fail 'Hardening requires an existing active UFW policy.'
+    rules=$(LC_ALL=C ufw status) || fail 'Could not read UFW rules.'
+    grep -Fxq 'Status: active' <<< "$rules" || fail 'Hardening requires an existing active UFW policy.'
+    printf 'SSH port [22]: ' >&3
+    IFS= read -r answer <&3 || fail 'Could not read the SSH port.'
+    port=${answer:-22}
+    valid_port "$port" || fail 'Invalid SSH port.'
+    read_ssh_sources sources
+    for source in "$warpgate_source" "${sources[@]}"; do
+        if [[ $source == *:* ]]; then
+            grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before adding IPv6 sources.'
+        fi
+        if ! ufw_has_ssh_allow "$rules" "$source" "$port" && [[ " ${missing[*]} " != *" $source "* ]]; then
+            missing+=("$source")
+        fi
+    done
+    if (( ${#missing[@]} == 0 )); then
+        info 'The requested SSH allow rules already exist.'
+        return
+    fi
+
+    header 'Planned firewall changes' >&3
+    for source in "${missing[@]}"; do
+        printf 'Append: allow TCP %s from %s\n' "$port" "$source" >&3
+    done
+    printf 'Existing rules and defaults will stay in place. Earlier rules can take precedence.\n' >&3
+    confirm_firewall_plan before-harden || fail 'Firewall changes declined.'
+    backup_ufw before-harden
+    for source in "${missing[@]}"; do
+        apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
+    done
+    printf 'Keep this session open and verify SSH from Warpgate and any newly allowed source in a separate session.\n'
 }
 
 valid_ipv4() {
@@ -1005,45 +1228,65 @@ read_setup_connection() {
     settings=("$client" "$target" "$port")
 }
 
+require_pristine_ufw() {
+    local status rules
+    require_ufw_ownership
+    if command -v ufw >/dev/null; then
+        status=$(LC_ALL=C ufw status) || fail 'Could not read UFW status.'
+        rules=$(LC_ALL=C ufw show added) || fail 'Could not read UFW rules.'
+        [[ $status == 'Status: inactive' && ! $rules =~ (^|$'\n')ufw[[:blank:]] ]] ||
+            fail 'UFW already has a policy. Use bootstrap.sh --harden to add SSH allows to active UFW.'
+        grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
+    fi
+}
+
 stage_ssh() {
     local setup_source=$1 target=$2 port=$3
-    local bastion=46.62.209.94
-    local key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM'
+    local source
+    local -a sources
     header "${4:-Warpgate and firewall}" >&3
-    [[ $setup_source != "$bastion" ]] || setup_source=
 
-    printf '%s\n' "$key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
+    printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
     [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
+    require_pristine_ufw
+    read_ssh_sources sources
+    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
+    printf 'Allow TCP %s from Warpgate (%s).\n' "$port" "$warpgate_source" >&3
+    for source in "${sources[@]}"; do
+        [[ $source != "$warpgate_source" ]] || continue
+        printf 'Allow TCP %s permanently from %s.\n' "$port" "$source" >&3
+    done
+    if [[ -n $setup_source && $setup_source != "$warpgate_source" && " ${sources[*]} " != *" $setup_source "* ]]; then
+        printf 'Allow TCP %s temporarily from %s.\n' "$port" "$setup_source" >&3
+    else
+        setup_source=
+    fi
+    confirm_firewall_plan before-setup || fail 'Firewall changes declined.'
 
     command -v ufw >/dev/null || apt-get install -y ufw
-    local status rules
-    status=$(LC_ALL=C ufw status)
-    rules=$(LC_ALL=C ufw show added)
-    [[ $status == 'Status: inactive' && ! $rules =~ (^|$'\n')ufw[[:blank:]] ]] ||
-        fail 'UFW already has a policy. Review it manually before bootstrapping.'
-    grep -qx 'IPV6=yes' /etc/default/ufw ||
-        fail 'Enable IPv6 handling in UFW before bootstrapping.'
-    if systemctl is-active --quiet nftables.service || systemctl is-enabled --quiet nftables.service; then
-        fail 'Standalone nftables is active or enabled. Review firewall ownership first.'
-    fi
+    grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
 
-    enroll_warpgate_key "$bastion" "$key"
+    enroll_warpgate_key "$warpgate_source" "$warpgate_key"
     record_step warpgate-key-enrolled
     backup_ufw before-setup
     apply_ufw default deny incoming
     apply_ufw default allow outgoing
-    apply_ufw allow from "$bastion" to any port "$port" proto tcp comment server-bootstrap-warpgate
+    apply_ufw allow from "$warpgate_source" to any port "$port" proto tcp comment server-bootstrap-warpgate
+    for source in "${sources[@]}"; do
+        [[ $source != "$warpgate_source" ]] || continue
+        apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
+    done
     if [[ -n $setup_source ]]; then
         apply_ufw allow from "$setup_source" to any port "$port" proto tcp comment server-bootstrap-temporary
     fi
     apply_ufw --force enable
-    printf '%s\n' "$bastion" "$setup_source" "$port" "$target" > "$state_dir/pending"
+    printf '%s\n' "$warpgate_source" "$setup_source" "$port" "$target" > "$state_dir/pending"
     record_step ufw-staged
 }
 
 finalize_ssh() {
     local connection=$1 client client_port target target_port
-    local setup_source port answer step
+    local setup_source port answer step rules rule_number
     local -a pending
     for step in warpgate-key-enrolled ufw-staged; do
         if [[ ! -f $state_dir/steps.log ]] || ! grep -Fxq -- "$step" "$state_dir/steps.log"; then
@@ -1067,13 +1310,29 @@ finalize_ssh() {
             fail 'Wait for the SSH rollback from the older bootstrap run to finish before retrying.'
         fi
         printf 'Setup temporarily allowed direct SSH from your setup IP %s (TCP port %s).\n' "$setup_source" "$port" >&3
-        warn 'Press Enter to remove the temporary SSH rule.' >&3
-        printf 'Press Ctrl+C to leave access as it is.\n> ' >&3
-        if ! IFS= read -r answer <&3 || [[ -n $answer ]]; then
+        warn 'Remove the temporary SSH rule? [y/N]' >&3
+        printf '> ' >&3
+        if ! IFS= read -r answer <&3 || [[ ${answer,,} != y && ${answer,,} != yes ]]; then
             fail 'Temporary SSH rule was not removed.'
         fi
-        backup_ufw before-finalize
-        ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
+        rules=$(LC_ALL=C ufw status numbered) || fail 'Could not read numbered UFW rules.'
+        rule_number=$(awk -v rule="$port/tcp ALLOW IN $setup_source # server-bootstrap-temporary" '
+            /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ {
+                number = $0
+                sub(/\].*/, "", number)
+                gsub(/[^0-9]/, "", number)
+                sub(/^[^]]*\][[:space:]]*/, "")
+                $1 = $1
+                if ($0 == rule) { print number; count++ }
+            }
+            END { if (count > 1) exit 1 }
+        ' <<< "$rules") || fail 'Multiple matching temporary rules. Review numbered UFW rules.'
+        if [[ -n $rule_number ]]; then
+            backup_ufw before-finalize
+            apply_ufw --force delete allow from "$setup_source" to any port "$port" proto tcp
+        else
+            warn 'The bootstrap-owned temporary rule is absent. Existing rules were preserved.'
+        fi
     else
         printf 'No temporary SSH rule to remove.\n' >&3
     fi

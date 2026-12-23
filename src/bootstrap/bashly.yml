@@ -1,9 +1,13 @@
 name: bootstrap.sh
-help: Set up a newly provisioned Ubuntu server.
+help: Set up, audit, or harden an Ubuntu server.
 
 flags:
   - long: --setup
     help: Run interactive bootstrap (default).
+  - long: --audit
+    help: Run the server security audit.
+  - long: --harden
+    help: Preview and confirm missing SSH allow rules for an active UFW policy.
   - long: --status
     help: Show recorded bootstrap steps.
   - long: --finalize-ssh

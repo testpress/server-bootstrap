@@ -1,2 +1,10 @@
 name: security-audit.sh
-help: Run a local security audit on Ubuntu using Lynis.
+help: Audit Ubuntu server security using installed tools and Testpress policy checks.
+
+flags:
+  - long: --prometheus
+    help: Print check results in Prometheus text format.
+  - long: --ssh-port
+    arg: port
+    default: "22"
+    help: SSH port to check for the Warpgate allow rule.
