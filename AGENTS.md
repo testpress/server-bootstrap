@@ -2,15 +2,24 @@
 
 ## README contract
 
-- Keep `README.md` strictly command-only. Every nonblank line must be part of a fenced Bash command block.
-- Include only commands people use to operate, verify, or build this repository. Keep alternatives in separate blocks so each block can be copied and run independently.
-- Put explanations, prerequisites, warnings, and implementation guidance in `AGENTS.md` or the relevant command's `--help`. Keep headings, prose, tables, and explanatory shell comments out of the README.
-- Before finishing a README edit, verify that every block contains a runnable command and passes `bash -n`.
+- Use a single table with Command and Description columns. Give each runnable command its own row and a short description of what it does.
+- Include only commands that download a repository script and pipe it to `bash` or `sudo bash`. Put local commands and supporting guidance in `AGENTS.md` or the relevant command's `--help`.
+- Escape pipes in Markdown table cells. After editing the README, check that each rendered command can be copied independently and passes `bash -n`.
 
 ## Bashly
 
 - Edit command definitions and handlers in `src/<script>/`. Use `initialize.sh` for script-specific functions and `src/lib/` for shared functions. Read `.agents/skills/bashly/SKILL.md` when changing a command or regenerating scripts.
-- After changing a command, run the README generation command for its source directory. Regenerate all commands after changing a shared partial. Include the generated `dist/` scripts with the source changes.
+- Regenerate each changed command from the repository root. Use all six source directories after changing a shared partial. Include the generated `dist/` scripts with the source changes.
+
+  ```bash
+  (
+      set -e
+      for source in bootstrap warpgate netbird docker node-exporter security-audit; do
+          docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
+              -e "BASHLY_SOURCE_DIR=src/$source" dannyben/bashly generate --env production
+      done
+  )
+  ```
 - Setup and SSH finalization can cross a sudo boundary. When adding a helper or variable used across that boundary, update the definitions forwarded by `run_with_sudo` in `src/lib/server.sh`.
 - Validate generated scripts with `bash -n` and `--help`. Run the lifecycle and NetBird tests under `tests/` for setup, audit, or firewall changes. Use mocked host commands for verification.
 
