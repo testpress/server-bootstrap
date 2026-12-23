@@ -109,7 +109,17 @@ offer_hardening() {
     printf '  • Show current vs proposed values and impact before applying any fix.\n' >&3
     printf '  • Re-run Lynis to confirm cleared findings. Unmapped findings remain advisory.\n' >&3
     printf '  • Extra SSH allow rules can be added after --finalize-ssh via dist/bootstrap.sh --harden.\n' >&3
-    offer_setup 'Run hardening now?' lynis_remediation
+    local answer
+    printf '\nRun hardening now? [y/N] ' >&3
+    if IFS= read -r answer <&3; then
+        case ${answer,,} in
+            y|yes)
+                lynis_remediation || return "$?"
+                hardening_ran=1
+                ;;
+        esac
+    fi
+    return 0
 }
 
 show_completed_summary() {
@@ -208,8 +218,14 @@ bootstrap() {
             if ! security_audit text "$ssh_port"; then
                 warn 'One or more security audit checks reported an error. Review the output above.'
             fi
+            local hardening_ran=0
             if ! offer_hardening; then
                 warn 'Hardening did not complete. Run dist/bootstrap.sh --harden later to retry.'
+            elif (( hardening_ran )); then
+                info 'Re-running security audit after hardening…'
+                if ! security_audit text "$ssh_port"; then
+                    warn 'One or more security audit checks reported an error. Review the output above.'
+                fi
             fi
             print_warpgate_setup '[4/5] Create the Warpgate SSH target' dist/bootstrap.sh
             return "$optional_result"

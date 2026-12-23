@@ -214,4 +214,14 @@ eval "$(declare -f security_audit | sed "s|/var/log/server-bootstrap-audit|$stat
 output=$(security_audit text 22)
 grep -Fq 'curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/bootstrap.sh | sudo bash -s -- --harden' <<< "$output"
 
+# --harden re-runs security_audit using the SSH port configured in harden_ssh, even if lynis_remediation returns non-zero.
+declare -A args=(['--harden']=1)
+lock_bootstrap() { :; }
+harden_ssh() { harden_ssh_port=2222; }
+lynis_remediation() { return 1; }
+security_audit() { printf '%s\n' "$2" > "$state_dir/audited-port"; return 0; }
+if output=$(root_command); then exit 1; fi
+[[ $(<"$state_dir/audited-port") == 2222 ]]
+grep -Fq 'Re-running security audit after hardening' <<< "$output"
+
 printf 'Security lifecycle checks passed.\n'

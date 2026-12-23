@@ -200,9 +200,10 @@ printf 'y\n' > "$work/input"
 (open_terminal; offer_hardening 3>/dev/null)
 (( remediation_ran == 0 )) # subshell
 remediation_ran=0
+hardening_ran=0
 exec 3>"$work/tty" 7<"$work/input"
 offer_hardening
-(( remediation_ran == 1 ))
+(( remediation_ran == 1 && hardening_ran == 1 ))
 
 # Re-running bootstrap --setup on a completed server prints a verification summary and exits 0.
 printf '%s\n' "$warpgate_source" 192.0.2.15 22 10.0.0.2 > "$state_dir/completed"

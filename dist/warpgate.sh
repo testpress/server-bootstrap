@@ -492,6 +492,7 @@ harden_ssh() {
     IFS= read -r answer <&3 || fail 'Could not read the SSH port.'
     port=${answer:-22}
     valid_port "$port" || fail 'Invalid SSH port.'
+    harden_ssh_port=$port
     read_ssh_sources sources
     for source in "$warpgate_source" "${sources[@]}"; do
         if [[ $source == *:* ]]; then
