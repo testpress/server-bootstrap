@@ -136,28 +136,6 @@ cyan_underlined() { print_in_color "\e[4;36m" "$*"; }
 black_underlined() { print_in_color "\e[4;30m" "$*"; }
 white_underlined() { print_in_color "\e[4;37m" "$*"; }
 
-docker_on_host() {
-    env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
-        docker --host unix:///var/run/docker.sock "$@"
-}
-
-docker_setup() (
-    header 'Docker setup'
-    if ! command -v docker >/dev/null; then
-        info 'Installing Docker Engine from the Ubuntu package repository…'
-        apt-get update &&
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends docker.io ||
-            fail 'Could not install Docker from the Ubuntu package repository.'
-        info 'Enabling and starting Docker…'
-        systemctl enable --now docker.service || fail 'Could not enable and start Docker.'
-    else
-        info 'Docker is already installed.'
-    fi
-    info 'Checking the local Docker daemon…'
-    docker_on_host info >/dev/null || fail 'Docker is installed, but its local daemon is unavailable.'
-    success 'Docker is ready.'
-)
-
 colors_enabled() {
     # Test the destination after redirection, including prompts written with >&3.
     [[ -t 1 && -n ${TERM:-} && $TERM != dumb && -z ${NO_COLOR:-} ]]
@@ -172,640 +150,6 @@ paint() {
 }
 
 inline_bold() { paint 1 "$1"; }
-
-is_testpress_netbird_management() {
-    case $1 in
-        https://netbird.testpress.in|https://netbird.testpress.in:443|https://netbird.testpress.in/|https://netbird.testpress.in:443/) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-netbird_command() {
-    # NetBird uses SUDO_USER to select a user profile. Run as the root service identity.
-    timeout 45s env -i PATH="$PATH" HOME=/root netbird "$@"
-}
-
-install_netbird() (
-    if command -v netbird >/dev/null; then
-        info 'NetBird is already installed.'
-        exit 0
-    fi
-
-    info 'Downloading the official NetBird installer…'
-
-    local installer
-    installer=$(mktemp) || fail 'Could not create a temporary NetBird installer.'
-    trap 'rm -f -- "$installer"' EXIT
-    curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 \
-        https://pkgs.netbird.io/install.sh -o "$installer" ||
-        fail 'Could not download the official NetBird installer.'
-    info 'Installing NetBird…'
-    SKIP_UI_APP=true sh "$installer" || fail 'NetBird installation failed.'
-    command -v netbird >/dev/null || fail 'The installer did not install the NetBird CLI.'
-)
-
-netbird_profile_settings() {
-    python3 - "${NETBIRD_CONFIG_DIR:-/var/lib/netbird}" <<'PY'
-import json
-import pathlib
-import re
-import sys
-
-directory = pathlib.Path(sys.argv[1])
-try:
-    active = json.loads((directory / "active_profile.json").read_text())
-    if active["name"] != "default":
-        sys.exit("NetBird is using a non-default profile. Review it before running setup.")
-    settings = json.loads((directory / "default.json").read_text())
-    url = settings.get("ManagementURL") or {}
-    management = f"{url['Scheme']}://{url['Host']}" if url else ""
-    interface = settings.get("WgIface") or "wt0"
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", interface):
-        sys.exit("Could not identify the NetBird interface.")
-    owners = settings.get("Owners") or []
-    if owners not in ([], ["uid:0"]):
-        sys.exit("The active NetBird profile belongs to another user. Review ownership first.")
-    required = {
-        "DisableClientRoutes": True,
-        "DisableServerRoutes": True,
-        "DisableDNS": False,
-        "DisableFirewall": False,
-        "DisableAutoConnect": False,
-        "ServerSSHAllowed": False,
-    }
-    print(management)
-    print(interface)
-    print(owners[0] if owners else "unowned")
-    other = {key: value for key, value in required.items() if key != "DisableFirewall"}
-    if all(settings.get(key) is value for key, value in required.items()):
-        print("ready")
-    elif (
-        all(settings.get(key) is value for key, value in other.items())
-        and settings.get("DisableFirewall") is True
-    ):
-        print("firewall-disabled")
-    else:
-        print("different")
-except (OSError, ValueError, KeyError, TypeError):
-    sys.exit("Could not read the NetBird service profile from /var/lib/netbird.")
-PY
-}
-
-netbird_status() {
-    netbird_command status --json | python3 -c '
-import ipaddress, json, re, sys
-
-try:
-    status = json.load(sys.stdin)
-    if not isinstance(status, dict):
-        sys.exit("Expected a NetBird status object.")
-except ValueError:
-    sys.exit("NetBird status did not contain valid JSON.")
-management = status.get("management") or {}
-signal = status.get("signal") or {}
-address = status.get("netbirdIp") or status.get("netbirdIpv6") or ""
-ready = False
-if address:
-    try:
-        ready = not ipaddress.ip_interface(address).ip.is_unspecified
-    except ValueError:
-        pass
-print(status.get("daemonStatus") or "Unknown")
-print(management.get("url") or "")
-print(address if ready and management.get("connected") and signal.get("connected") else "")
-print("ssh-enabled" if (status.get("sshServer") or {}).get("enabled") else "ssh-disabled")
-peers = (status.get("peers") or {}).get("details") or []
-seen = set()
-for peer in sorted(peers, key=lambda peer: peer.get("status") != "Connected"):
-    name = (peer.get("fqdn") or "").lower().rstrip(".")
-    if name not in seen and re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+netbird\.selfhosted", name):
-        seen.add(name)
-        print(name)
-'
-}
-
-netbird_resolver_target() {
-    local resolv_conf=${NETBIRD_RESOLV_CONF:-/etc/resolv.conf}
-    [[ -L $resolv_conf ]] && readlink -f -- "$resolv_conf"
-}
-
-netbird_stub_listening() {
-    # Read all socket rows so finding the stub does not break the pipe.
-    ss -Hlnu 'sport = :53' | awk '
-        NF >= 2 && ($(NF - 1) == "127.0.0.53:53" || $(NF - 1) == "127.0.0.53%lo:53") { found = 1 }
-        END { exit !found }
-    '
-}
-
-netbird_resolved_dropin() {
-    printf '%s\n' /etc/systemd/resolved.conf.d/99-server-bootstrap-netbird.conf
-}
-
-netbird_resolv_conf_nameservers() {
-    awk '$1 == "nameserver" {
-        server = $2
-        sub(/%.*$/, "", server)
-        if (server != "" && server != "127.0.0.53" && server != "127.0.0.1" && server != "::1")
-            print server
-    }' "${NETBIRD_RESOLV_CONF:-/etc/resolv.conf}"
-}
-
-netbird_ensure_resolved_upstreams() {
-    local interface=$1 upstream dropin
-    local -a nameservers=()
-    upstream=$(netbird_upstream_dns "$interface") || return 1
-    [[ -z $upstream ]] || return 0
-
-    mapfile -t nameservers < <(netbird_resolv_conf_nameservers)
-    (( ${#nameservers[@]} > 0 )) || return 1
-
-    netbird_save_resolver_backup || return 1
-
-    dropin=$(netbird_resolved_dropin)
-    install -d -- /etc/systemd/resolved.conf.d || return 1
-    if [[ ! -f $dropin && ! -e $state_dir/netbird-resolved-dns.conf ]]; then
-        : >"$state_dir/netbird-resolved-dns-created" || return 1
-    fi
-    {
-        printf '%s\n' '# Managed by server-bootstrap for NetBird setup.' '[Resolve]'
-        printf 'DNS=%s\n' "${nameservers[*]}"
-    } >"$dropin" || return 1
-    systemctl restart systemd-resolved.service || return 1
-    netbird_stub_listening || return 1
-}
-
-set_netbird_resolver_link() (
-    local target=$1 directory
-    directory=$(mktemp -d /etc/.server-bootstrap-dns.XXXXXX) || exit 1
-    trap 'rm -rf -- "$directory"' EXIT
-    ln -s -- "$target" "$directory/resolv.conf" &&
-        mv -Tf -- "$directory/resolv.conf" /etc/resolv.conf
-)
-
-netbird_save_resolver_backup() {
-    local dropin
-    [[ -e $state_dir/netbird-resolv.conf || -L $state_dir/netbird-resolv.conf ]] && return 0
-    dropin=$(netbird_resolved_dropin)
-    if [[ -f $dropin ]]; then
-        cp -a -- "$dropin" "$state_dir/netbird-resolved-dns.conf" || return 1
-    fi
-    cp -a -- /etc/resolv.conf "$state_dir/netbird-resolv.conf"
-}
-
-restore_netbird_resolver() {
-    local backup=$state_dir/netbird-resolv.conf dropin_backup=$state_dir/netbird-resolved-dns.conf
-    local target
-    if [[ ! -e $backup && ! -L $backup && ! -e $dropin_backup && ! -f $state_dir/netbird-resolved-dns-created ]]; then
-        info 'No resolver change was saved by NetBird setup.'
-        return
-    fi
-
-    info 'Checking the current resolver configuration…'
-    if [[ -L $backup ]]; then
-        target=$(netbird_resolver_target) || fail 'The current resolver is no longer managed by this script.'
-        case $target in
-            /run/systemd/resolve/stub-resolv.conf)
-                target=$(readlink -- "$backup") || fail 'Could not read the saved resolver link.'
-                set_netbird_resolver_link "$target" || fail "Could not restore the resolver link from $backup."
-                ;;
-            /run/systemd/resolve/resolv.conf) ;;
-            *) fail "The resolver link changed outside setup. Review $backup before restoring it." ;;
-        esac
-        rm -- "$backup" || fail "Could not remove the saved resolver backup at $backup."
-    elif [[ -f $backup ]]; then
-        if [[ -L /etc/resolv.conf ]]; then
-            [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||
-                fail "The resolver link changed outside setup. Review $backup before restoring it."
-            rm -f -- /etc/resolv.conf || fail "Could not restore the resolver configuration from $backup."
-        elif ! cmp -s -- "$backup" /etc/resolv.conf; then
-            fail "The resolver changed outside setup. Review $backup before restoring it."
-        fi
-        cp -a -- "$backup" /etc/resolv.conf || fail "Could not restore the resolver configuration from $backup."
-        rm -- "$backup" || fail "Could not remove the saved resolver backup at $backup."
-    elif [[ -e $backup ]]; then
-        fail "The saved resolver backup at $backup is not a supported type."
-    fi
-    if [[ -e $dropin_backup ]]; then
-        cp -a -- "$dropin_backup" "$(netbird_resolved_dropin)" || fail "Could not restore the saved systemd-resolved DNS configuration."
-        rm -- "$dropin_backup" || fail "Could not remove the saved systemd-resolved DNS configuration."
-        systemctl restart systemd-resolved.service || fail 'Could not restart systemd-resolved after restoring DNS configuration.'
-    elif [[ -f $state_dir/netbird-resolved-dns-created ]]; then
-        rm -f -- "$(netbird_resolved_dropin)" || fail 'Could not remove the systemd-resolved DNS configuration created by setup.'
-        rm -- "$state_dir/netbird-resolved-dns-created" || fail 'Could not remove the saved systemd-resolved DNS marker.'
-        systemctl restart systemd-resolved.service || fail 'Could not restart systemd-resolved after removing DNS configuration.'
-    fi
-    success 'Restored the original resolver configuration.'
-}
-
-netbird_upstream_dns() {
-    local interface=$1
-    LC_ALL=C resolvectl dns | awk -v link="($interface):" '
-        $0 ~ /^(Global:|Link )/ && index($0, link) == 0 {
-            sub(/^[^:]+:[[:space:]]*/, "")
-            if (length($0)) print
-        }
-    '
-}
-
-netbird_default_routes() {
-    ip -4 -o route show table all default &&
-        ip -6 -o route show table all default | sed -E 's/ expires [^ ]+//g'
-}
-
-netbird_reverse_zones() {
-    local interface=$1
-    ip -o addr show dev "$interface" | python3 -c '
-import ipaddress, sys
-
-zones = set()
-for line in sys.stdin:
-    fields = line.split()
-    for index, field in enumerate(fields[:-1]):
-        if field not in ("inet", "inet6"):
-            continue
-        try:
-            network = ipaddress.ip_network(fields[index + 1], strict=False)
-        except ValueError:
-            continue
-        if network.is_link_local or network.is_loopback or network.is_unspecified:
-            continue
-        if network.version == 4:
-            labels = (network.prefixlen + 7) // 8
-            if labels:
-                octets = str(network.network_address).split(".")[:labels]
-                zones.add(".".join(reversed(octets)) + ".in-addr.arpa")
-        else:
-            nibbles = (network.prefixlen + 3) // 4
-            if nibbles:
-                digits = network.network_address.exploded.replace(":", "")[:nibbles]
-                zones.add(".".join(reversed(digits)) + ".ip6.arpa")
-print("\n".join(sorted(zones)))
-'
-}
-
-netbird_dns_is_scoped() {
-    local interface=$1 domains default_route servers zones domain
-    local -a names=()
-    local -A allowed=([netbird.selfhosted]=1)
-    domains=$(LC_ALL=C resolvectl domain "$interface") &&
-        default_route=$(LC_ALL=C resolvectl default-route "$interface") &&
-        servers=$(LC_ALL=C resolvectl dns "$interface") || return 1
-    [[ ${default_route##*: } != yes ]] || return 2
-    [[ ${default_route##*: } == no && ${servers#*:} =~ [^[:space:]] ]] || return 1
-    read -r -a names <<< "${domains#*:}"
-    (( ${#names[@]} > 0 )) || return 1
-    zones=$(netbird_reverse_zones "$interface") || return 1
-    while IFS= read -r domain; do
-        if [[ -n $domain ]]; then
-            allowed["$domain"]=1
-        fi
-    done <<< "$zones"
-    for domain in "${names[@]}"; do
-        domain=${domain#\~}
-        domain=${domain%.}
-        [[ -n $domain && -n ${allowed["$domain"]:-} ]] || return 2
-    done
-}
-
-enroll_netbird() (
-    local key
-    set +x
-    ulimit -c 0
-    open_terminal
-    printf 'One-time NetBird setup key: ' >&3
-    if ! IFS= read -rs key <&3; then
-        printf '\n' >&3
-        fail 'Could not read the NetBird setup key.'
-    fi
-    printf '\n' >&3
-    [[ -n $key ]] || fail 'The NetBird setup key cannot be empty.'
-
-    info 'Registering this server with Testpress NetBird…'
-    # The file argument refers to an anonymous pipe. Keep the key out of argv and logs.
-    netbird_command up "$@" --setup-key-file <(printf '%s\n' "$key") >/dev/null 2>&1 ||
-        fail 'NetBird registration failed. Check the setup key and management server, then retry.'
-)
-
-verify_netbird_peer_dns() {
-    local interface=$1 peer
-    shift
-    (( $# > 0 )) || fail 'NetBird did not list any peers under netbird.selfhosted. Check peer access and rerun setup.'
-    for peer in "$@"; do
-        info "Checking private DNS for $peer…"
-        if timeout 8s resolvectl --cache=no --protocol=dns --interface="$interface" query "$peer" >/dev/null 2>&1; then
-            success "Private DNS resolves $peer."
-            return
-        fi
-    done
-    fail 'Private DNS could not be verified. Check DNS and access for the discovered NetBird peers, then rerun setup.'
-}
-
-netbird_setup() (
-    local target upstream current_upstream routes current_routes profile status interface owner stage
-    local original_link_changed=0 connection_started=0 enable_firewall=0 dns_verified=0
-    local -a settings connection up_options
-    local management=https://netbird.testpress.in
-    local public_domain=example.com
-    local enrollment_marker=$state_dir/netbird-registered
-    export LC_ALL=C
-
-    header 'NetBird setup'
-    info 'Checking systemd-resolved and existing public DNS…'
-    command -v python3 >/dev/null || fail 'Python 3 is required to read NetBird status.'
-    systemctl is-active --quiet systemd-resolved.service &&
-        systemctl is-enabled --quiet systemd-resolved.service ||
-        fail 'Enable systemd-resolved and confirm the host DNS configuration before running NetBird setup.'
-    resolvectl --cache=no --help >/dev/null 2>&1 ||
-        fail 'The resolver must support uncached DNS checks (systemd 248 or later).'
-
-    local resolv_conf=${NETBIRD_RESOLV_CONF:-/etc/resolv.conf}
-    if [[ -L $resolv_conf ]]; then
-        target=$(netbird_resolver_target) ||
-            fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink or a regular resolv.conf file.'
-        case $target in
-            /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf) ;;
-            *) fail 'The host uses a different resolver. Migrate its upstream DNS to systemd-resolved before running setup.' ;;
-        esac
-    elif [[ -f $resolv_conf ]]; then
-        target=$resolv_conf
-    else
-        fail 'Expected /etc/resolv.conf to be a systemd-resolved symlink or a regular resolv.conf file.'
-    fi
-    [[ -r /run/systemd/resolve/stub-resolv.conf ]] && netbird_stub_listening ||
-        fail 'The systemd-resolved DNS stub is not listening.'
-    timeout 10s getent ahosts "$public_domain" >/dev/null ||
-        fail 'Public DNS must be working before NetBird setup.'
-
-    install_netbird || fail 'NetBird installation did not complete.'
-    systemctl is-active --quiet netbird.service ||
-        fail 'NetBird service is not running. Review its configuration before starting it.'
-    info 'Checking the local NetBird service and profile…'
-    profile=$(netbird_profile_settings) || fail 'Could not verify the default NetBird service profile.'
-    mapfile -t settings <<< "$profile"
-    interface=${settings[1]}
-    owner=${settings[2]}
-    upstream=$(netbird_upstream_dns "$interface") || fail 'Could not inspect existing upstream DNS.'
-    if [[ -z $upstream && $target != /run/systemd/resolve/stub-resolv.conf ]]; then
-        netbird_save_resolver_backup "" ||
-            fail 'Could not save the original resolver configuration.'
-        original_link_changed=1
-        netbird_ensure_resolved_upstreams "$interface" ||
-            fail 'No DNS upstream independent of NetBird was found and existing DNS servers could not be preserved.'
-        upstream=$(netbird_upstream_dns "$interface") || fail 'Could not inspect existing upstream DNS.'
-    fi
-    [[ -n $upstream ]] || fail 'No DNS upstream independent of NetBird was found.'
-    routes=$(netbird_default_routes) || fail 'Could not record the current default routes.'
-
-    status=$(netbird_status) || fail 'Could not read NetBird daemon status.'
-    mapfile -t connection <<< "$status"
-    stage=${connection[0]}
-    if ! is_testpress_netbird_management "${settings[0]}"; then
-        case ${settings[0]} in
-            ''|https://api.netbird.io|https://api.netbird.io:443)
-                [[ $stage == NeedsLogin && -z ${connection[2]} ]] ||
-                    fail 'NetBird is configured for another management server. The existing connection was preserved.'
-                ;;
-            *) fail 'NetBird is configured for another management server. The existing connection was preserved.' ;;
-        esac
-    fi
-
-    case $stage in
-        Connected)
-            if [[ ${settings[3]} == firewall-disabled && ${connection[3]} == ssh-disabled ]]; then
-                enable_firewall=1
-            else
-                [[ ${settings[3]} == ready && ${connection[3]} == ssh-disabled ]] ||
-                    fail 'The connected profile has different settings. Apply the requested flags during a maintenance window.'
-            fi
-            [[ $target == /run/systemd/resolve/stub-resolv.conf ]] && netbird_dns_is_scoped "$interface" ||
-                fail 'The connected profile does not have safe split DNS. Review its DNS policy during a maintenance window.'
-            ;;
-        NeedsLogin)
-            [[ ! -e $enrollment_marker ]] ||
-                fail 'This server was already enrolled. Review the existing peer before re-registering.'
-            ;;
-        Idle) ;;
-        *) fail "NetBird is in state $stage. Resolve the existing connection or login issue before retrying." ;;
-    esac
-
-    trap '
-        result=$?
-        if (( result != 0 && dns_verified == 0 )); then
-            if (( connection_started )); then
-                netbird_command down >/dev/null 2>&1 ||
-                    warn "Could not disconnect the session started by setup. Check NetBird DNS policy."
-                systemctl disable netbird.service >/dev/null 2>&1 ||
-                    warn "Could not suspend NetBird startup after failed setup."
-            fi
-            if (( original_link_changed )); then
-                restore_netbird_resolver
-            fi
-        fi
-        exit "$result"
-    ' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-
-    if [[ $target != /run/systemd/resolve/stub-resolv.conf ]]; then
-        netbird_save_resolver_backup "$upstream" ||
-            fail 'Could not save the original resolver configuration.'
-        original_link_changed=1
-        info 'Switching to the systemd-resolved stub…'
-        set_netbird_resolver_link /run/systemd/resolve/stub-resolv.conf || fail 'Could not select the resolver stub.'
-        netbird_stub_listening || fail 'The systemd-resolved DNS stub is not listening.'
-        timeout 10s getent ahosts "$public_domain" >/dev/null ||
-            fail 'Public DNS stopped resolving after switching to the systemd-resolved stub.'
-    fi
-
-    if [[ $owner == unowned ]]; then
-        info 'Assigning the NetBird profile to root…'
-        netbird_command profile claim default --owner uid:0 >/dev/null ||
-            fail 'Could not assign the unattended NetBird profile to root.'
-    fi
-    up_options=(--management-url "$management" --disable-dns=false --disable-client-routes
-        --disable-server-routes --allow-server-ssh=false --disable-firewall=false --disable-auto-connect=false --no-browser)
-    case $stage in
-        NeedsLogin)
-            connection_started=1
-            enroll_netbird "${up_options[@]}" || exit 1
-            info 'NetBird enrollment completed.'
-            touch -- "$enrollment_marker" || fail 'Could not record that this peer was enrolled.'
-            ;;
-        Idle)
-            connection_started=1
-            info 'Reconnecting the existing NetBird profile…'
-            netbird_command up "${up_options[@]}" >/dev/null 2>&1 ||
-                fail 'Could not reconnect the existing profile. No new setup key was requested.'
-            ;;
-        Connected)
-            if (( enable_firewall )); then
-                info 'Reconnecting NetBird to enable its firewall…'
-                # netbird up ignores flag changes while already connected.
-                netbird_command down >/dev/null 2>&1 ||
-                    fail 'Could not disconnect the existing NetBird profile to enable its firewall.'
-                connection_started=1
-                netbird_command up "${up_options[@]}" >/dev/null 2>&1 ||
-                    fail 'Could not reconnect the existing profile with the NetBird firewall enabled. No new setup key was requested.'
-            else
-                info 'NetBird is already connected.'
-            fi
-            ;;
-    esac
-
-    info 'Waiting for NetBird Management, Signal, and split DNS…'
-    local attempt
-    for ((attempt = 1; attempt <= 15; attempt++)); do
-        status=$(netbird_status) || fail 'Lost contact with the NetBird daemon.'
-        mapfile -t connection <<< "$status"
-        if netbird_dns_is_scoped "$interface"; then
-            [[ -z ${connection[2]} ]] || break
-        elif (( $? == 2 )); then
-            fail 'Expected only netbird.selfhosted and NetBird overlay reverse zones on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
-        fi
-        if (( attempt == 5 || attempt == 10 )); then
-            info 'Still waiting for NetBird connectivity and split DNS…'
-        fi
-        sleep 2
-    done
-    [[ ${connection[0]} == Connected && -n ${connection[2]} && ${connection[3]} == ssh-disabled ]] &&
-        systemctl is-active --quiet netbird.service ||
-        fail 'NetBird is not fully connected with an assigned address and SSH disabled.'
-    is_testpress_netbird_management "${connection[1]}" ||
-        fail 'The connected management server is not the Testpress instance.'
-    netbird_dns_is_scoped "$interface" ||
-        fail 'Expected only netbird.selfhosted and NetBird overlay reverse zones on the NetBird DNS link. Check for a primary nameserver or extra zones in NetBird.'
-    [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] ||
-        fail 'NetBird did not use the systemd-resolved stub.'
-    info 'Verifying public DNS, upstream resolvers, and default routes…'
-    current_upstream=$(netbird_upstream_dns "$interface") || fail 'Could not recheck existing upstream DNS.'
-    [[ $current_upstream == "$upstream" ]] || fail 'The upstream DNS configuration changed during setup.'
-    timeout 10s resolvectl --cache=no --protocol=dns query "$public_domain" >/dev/null &&
-        timeout 10s getent ahosts "$public_domain" >/dev/null ||
-        fail 'Public DNS failed after NetBird setup.'
-    profile=$(netbird_profile_settings) || fail 'Could not confirm saved NetBird settings.'
-    mapfile -t settings <<< "$profile"
-    [[ ${settings[2]} == uid:0 && ${settings[3]} == ready ]] ||
-        fail 'The requested NetBird settings were not saved to the root-owned profile.'
-    current_routes=$(netbird_default_routes) || fail 'Could not verify the current default routes.'
-    [[ $current_routes == "$routes" ]] || fail 'Default routes changed during setup.'
-    systemctl enable netbird.service >/dev/null &&
-        systemctl is-enabled --quiet netbird.service ||
-        fail 'Could not enable NetBird at boot.'
-    touch -- "$enrollment_marker" || fail 'Could not record that this peer is enrolled.'
-    dns_verified=1
-
-    success "NetBird management and signal connected. Address: ${connection[2]}"
-    success 'Public DNS resolves through the existing upstream configuration.'
-    verify_netbird_peer_dns "$interface" "${connection[@]:4:5}"
-)
-
-node_exporter_firewall_ready() {
-    local source=$1
-    LC_ALL=C ufw status numbered | awk -v source="$source" '
-        /^Status: active$/ { active = 1 }
-        /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ {
-            sub(/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]*/, "")
-            $1 = $1
-            if ($0 ~ /\(v6\)/) {
-                if (++ipv6 == 1 && $0 == "9100/tcp (v6) DENY IN Anywhere (v6) # server-bootstrap-node-exporter-deny") deny6 = 1
-            } else if (++ipv4 == 1 && $0 == "9100/tcp ALLOW IN " source " # server-bootstrap-node-exporter-allow") allow4 = 1
-            else if (ipv4 == 2 && $0 == "9100/tcp DENY IN Anywhere # server-bootstrap-node-exporter-deny") deny4 = 1
-        }
-        END { exit !(active && allow4 && deny4 && deny6) }
-    '
-}
-
-node_exporter_setup() (
-    local source=65.21.236.56 name=testpress-node-exporter
-    local image=quay.io/prometheus/node-exporter:v1.13.1
-    local label=com.testpress.server-bootstrap
-    local status containers container_id= running= listeners published options metrics attempt
-    local -a flags=(--path.rootfs=/host --web.listen-address=0.0.0.0:9100)
-
-    header 'Node Exporter setup'
-    info 'Checking required tools and UFW…'
-    command -v curl >/dev/null && command -v ss >/dev/null && command -v ufw >/dev/null ||
-        fail 'Node Exporter setup requires curl, iproute2, and UFW.'
-    status=$(LC_ALL=C ufw status) || fail 'Could not read the current UFW policy.'
-    grep -Fxq 'Status: active' <<< "$status" &&
-        grep -Fxq 'IPV6=yes' /etc/default/ufw &&
-        grep -Fxq 'ENABLED=yes' /etc/ufw/ufw.conf &&
-        [[ $(systemctl is-enabled ufw.service 2>/dev/null) == enabled ]] ||
-        fail 'Node Exporter requires active, boot-enabled UFW with IPv6 support. Configure the host firewall first.'
-    if systemctl is-active --quiet nftables.service || systemctl is-enabled --quiet nftables.service; then
-        fail 'Standalone nftables is active or enabled. Review firewall ownership before setting up Node Exporter.'
-    fi
-
-    docker_setup || fail 'Node Exporter requires a working local Docker daemon.'
-    info 'Checking for an existing Node Exporter container and port conflicts…'
-    containers=$(docker_on_host container ls --all --no-trunc --filter "name=^/$name$" --format '{{.ID}}') ||
-        fail 'Could not look up the Node Exporter container.'
-    if [[ -n $containers ]]; then
-        container_id=$containers
-        options=$(docker_on_host inspect --type container --format \
-            '{{index .Config.Labels "com.testpress.server-bootstrap"}} {{.HostConfig.NetworkMode}} {{.HostConfig.PidMode}} {{.HostConfig.RestartPolicy.Name}} {{.Config.Image}} {{join .Config.Cmd " "}}{{range .Mounts}}{{if eq .Destination "/host"}} {{.Source}} {{.RW}} {{.Propagation}}{{end}}{{end}}' \
-            "$container_id") || fail 'Could not inspect the existing Node Exporter container.'
-        [[ $options == "node-exporter host host unless-stopped $image ${flags[*]} / false rslave" ]] ||
-            fail "Container $name has a different configuration. Review it before running setup."
-        running=$(docker_on_host inspect --type container --format '{{.State.Running}}' "$container_id") ||
-            fail 'Could not check whether the Node Exporter container is running.'
-    fi
-
-    # A Docker-published port can bypass UFW even when there is no host socket.
-    published=$(docker_on_host container ls --format '{{.Ports}}') ||
-        fail 'Could not inspect Docker port mappings.'
-    [[ $published != *':9100->'* ]] ||
-        fail 'A Docker container already publishes port 9100. Review that mapping before running setup.'
-    if [[ $running != true ]]; then
-        listeners=$(ss -H -ltn 'sport = :9100') || fail 'Could not check for existing TCP listeners.'
-        [[ -z $listeners ]] || fail 'TCP port 9100 already has a listener. The existing service was left alone.'
-    fi
-
-    info 'Checking the UFW rules for TCP 9100…'
-    if ! node_exporter_firewall_ready "$source"; then
-        info "Backing up UFW and restricting remote TCP 9100 to $source…"
-        backup_ufw before-node-exporter || fail 'Could not back up the current UFW policy.'
-        # Put the deny in place before granting the monitoring server access.
-        apply_ufw prepend deny in proto tcp from any to any port 9100 comment server-bootstrap-node-exporter-deny
-        apply_ufw prepend allow in proto tcp from "$source" to any port 9100 comment server-bootstrap-node-exporter-allow
-        node_exporter_firewall_ready "$source" ||
-            fail 'Could not verify the Node Exporter rules are first in UFW. Review the numbered rules before retrying.'
-    else
-        info "UFW already restricts remote TCP 9100 to $source."
-    fi
-
-    if [[ -z $container_id ]]; then
-        if ! docker_on_host image inspect "$image" >/dev/null 2>&1; then
-            info "Pulling $image…"
-            docker_on_host pull "$image" || fail 'Could not pull the Node Exporter image.'
-        fi
-        info 'Starting the Node Exporter container…'
-        docker_on_host run --detach --name "$name" --label "$label=node-exporter" \
-            --network host --pid host --restart unless-stopped --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --volume /:/host:ro,rslave "$image" "${flags[@]}" >/dev/null ||
-            fail "Could not start Node Exporter. Check docker logs $name for details."
-    elif [[ $running != true ]]; then
-        info 'Starting the existing Node Exporter container…'
-        docker_on_host start "$container_id" >/dev/null || fail "Could not start the existing $name container."
-    else
-        info 'Node Exporter is already running.'
-    fi
-
-    info 'Waiting for Node Exporter metrics on port 9100…'
-    for ((attempt = 1; attempt <= 10; attempt++)); do
-        if metrics=$(curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:9100/metrics 2>/dev/null) &&
-            grep -q '^node_exporter_build_info{' <<< "$metrics"; then
-            success "Node Exporter is serving metrics. UFW allows remote TCP 9100 only from $source."
-            return
-        fi
-        if (( attempt == 5 )); then
-            info 'Node Exporter has not served metrics yet. Retrying…'
-        fi
-        sleep 1
-    done
-    fail "Node Exporter did not serve metrics. Check docker logs $name for details."
-)
 
 fail() {
     { paint '1;31' 'Error:'; printf ' %s\n' "$*"; } >&2
@@ -836,131 +180,6 @@ kv_line() {
     inline_bold "$2"
     printf '\n'
 }
-
-audit_result() {
-    local check=$1 status=$2
-    if [[ $format == prometheus ]]; then
-        printf 'server_bootstrap_security_audit{check="%s",status="%s"} 1\n' "$check" "$status"
-    else
-        printf '%-28s %s\n' "$check" "$status"
-    fi
-}
-
-audit_lynis() {
-    local status=0 report=/var/log/lynis-report.dat
-    if ! command -v lynis >/dev/null; then
-        audit_result lynis missing
-        return
-    fi
-    lynis audit system --quick --report-file "$report" >&2 || status=$?
-    case $status in
-        0|78)
-            if (( status == 78 )) || grep -Fq 'warning[]=' "$report"; then
-                audit_result lynis warning
-            else
-                audit_result lynis completed
-            fi
-            ;;
-        *)
-            audit_result lynis error
-            return 1
-            ;;
-    esac
-}
-
-audit_docker_bench() {
-    local bench
-    if ! command -v docker >/dev/null; then
-        audit_result docker_bench not_applicable
-    elif ! bench=$(command -v docker-bench-security.sh); then
-        audit_result docker_bench missing
-    elif env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
-        "$bench" -l "$report_dir/docker-bench" >&2; then
-        audit_result docker_bench completed
-    else
-        audit_result docker_bench error
-        return 1
-    fi
-}
-
-audit_netbird() {
-    local profile status
-    local -a config connection
-    if ! command -v netbird >/dev/null; then
-        audit_result netbird missing
-        return
-    fi
-    if ! profile=$(netbird_profile_settings) || ! status=$(netbird_status); then
-        audit_result netbird error
-        return 1
-    fi
-    mapfile -t config <<< "$profile"
-    mapfile -t connection <<< "$status"
-    if is_testpress_netbird_management "${config[0]:-}" &&
-        is_testpress_netbird_management "${connection[1]:-}" &&
-        [[ ${config[3]:-} == ready && ${connection[0]:-} == Connected &&
-        -n ${connection[2]:-} && ${connection[3]:-} == ssh-disabled ]] &&
-        [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] &&
-        netbird_dns_is_scoped "${config[1]}" >/dev/null 2>&1; then
-        audit_result netbird pass
-    else
-        audit_result netbird warning
-    fi
-}
-
-audit_testpress_firewall() {
-    local port=$1 rules groups home
-    if ! command -v ufw >/dev/null; then
-        audit_result ufw missing
-    elif ! rules=$(LC_ALL=C ufw status); then
-        audit_result ufw error
-        return 1
-    elif grep -Fxq 'Status: active' <<< "$rules" && grep -Fxq 'IPV6=yes' /etc/default/ufw &&
-        systemctl is-enabled --quiet ufw.service && (require_ufw_ownership) 2>/dev/null; then
-        audit_result ufw pass
-    else
-        audit_result ufw warning
-    fi
-
-    if grep -Fxq 'Status: active' <<< "${rules:-}" && ufw_has_ssh_allow "$rules" "$warpgate_source" "$port"; then
-        audit_result warpgate_ssh_allow pass
-    else
-        audit_result warpgate_ssh_allow warning
-    fi
-    if groups=$(id -nG ubuntu 2>/dev/null) && [[ " $groups " == *' sudo '* ]] &&
-        home=$(getent passwd ubuntu | cut -d: -f6) && [[ $home == /* && $home != / ]] &&
-        runuser -u ubuntu -- grep -Fxq -- "from=\"$warpgate_source\" $warpgate_key warpgate" \
-            "$home/.ssh/authorized_keys" 2>/dev/null; then
-        audit_result warpgate_account_key pass
-    else
-        audit_result warpgate_account_key warning
-    fi
-    if command -v ufw >/dev/null && node_exporter_firewall_ready 65.21.236.56; then
-        audit_result monitoring_firewall pass
-    else
-        audit_result monitoring_firewall warning
-    fi
-}
-
-security_audit() (
-    local format=$1 port=$2 report_dir=/var/log/server-bootstrap-audit failed=0
-    require_root
-    valid_port "$port" || fail 'Invalid SSH port.'
-    umask 077
-    install -d -m 0700 "$report_dir" || fail 'Could not prepare the audit report directory.'
-    exec 4>"$report_dir/lock"
-    flock -n 4 || fail 'Another security audit is running.'
-
-    if [[ $format == prometheus ]]; then
-        printf '# HELP server_bootstrap_security_audit Latest result of a server security check.\n'
-        printf '# TYPE server_bootstrap_security_audit gauge\n'
-    fi
-    audit_lynis || failed=1
-    audit_docker_bench || failed=1
-    audit_testpress_firewall "$port" || failed=1
-    audit_netbird || failed=1
-    return "$failed"
-)
 
 state_dir=/var/lib/server-bootstrap
 
@@ -1023,26 +242,35 @@ run_with_sudo() {
                 netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
                 enroll_netbird verify_netbird_peer_dns netbird_setup \
                 docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup \
-                audit_result audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
+                audit_result print_lynis_summary audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
                 lynis_remediation lynis_scan lynis_report_has_test lynis_managed_file_fix lynis_plan_fixes lynis_apply_fix
         fi
         printf '%s "$@"\n' "$entry"
     } | sudo bash -s -- "$mode" "$connection"
 }
 
-setup_mode() {
-    local flag selected=
-    for flag in --setup --audit --harden --status --finalize-ssh; do
-        if [[ -n ${args[$flag]:-} ]]; then
-            [[ -z $selected ]] || fail 'Choose only one operation.'
-            selected=$flag
-        fi
-    done
-
-    if [[ -n ${args[ssh_connection]+x} && $selected != --setup && $selected != --finalize-ssh ]]; then
-        fail 'Specify --setup or --finalize-ssh when passing SSH connection details.'
+apply_ufw() {
+    local output
+    if ! output=$(ufw "$@" 2>&1); then
+        fail "UFW failed: $output"
     fi
-    printf '%s\n' "${selected:---setup}"
+}
+
+backup_ufw() {
+    local phase=$1 backup_dir
+    backup_dir=$(mktemp -d "$state_dir/ufw-$phase-XXXXXX") || fail 'Could not create UFW backup directory.'
+    if ! cp -a -- /etc/ufw "$backup_dir/ufw" ||
+        ! cp -a -- /etc/default/ufw "$backup_dir/default.ufw" ||
+        ! LC_ALL=C ufw status verbose > "$backup_dir/status.txt" ||
+        ! LC_ALL=C ufw show added > "$backup_dir/configured-rules.txt" ||
+        ! LC_ALL=C ufw show raw > "$backup_dir/live-rules.txt"; then
+        fail "UFW backup failed. Partial backup: $backup_dir"
+    fi
+    printf 'UFW backup: %s\n' "$backup_dir"
+}
+
+valid_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
 warpgate_source=46.62.209.94
@@ -1243,7 +471,7 @@ ufw_has_ssh_allow() {
     local rules=$1 source=$2 port=$3
     awk -v source="$source" -v port="$port" '
         { sub(/ #.*/, ""); $1 = $1 }
-        $0 == port "/tcp ALLOW IN " source { found = 1 }
+        $0 == port "/tcp ALLOW " source || $0 == port "/tcp ALLOW IN " source { found = 1 }
         END { exit !found }
     ' <<< "$rules"
 }
@@ -1286,6 +514,21 @@ harden_ssh() {
         apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
     done
     printf 'Keep this session open and verify SSH from Warpgate and any newly allowed source in a separate session.\n'
+}
+
+setup_mode() {
+    local flag selected=
+    for flag in --setup --audit --harden --status --finalize-ssh; do
+        if [[ -n ${args[$flag]:-} ]]; then
+            [[ -z $selected ]] || fail 'Choose only one operation.'
+            selected=$flag
+        fi
+    done
+
+    if [[ -n ${args[ssh_connection]+x} && $selected != --setup && $selected != --finalize-ssh ]]; then
+        fail 'Specify --setup or --finalize-ssh when passing SSH connection details.'
+    fi
+    printf '%s\n' "${selected:---setup}"
 }
 
 valid_ipv4() {
@@ -1373,30 +616,6 @@ print_warpgate_setup() {
     printf '\n\nThen run this on the target:\n\n'
     paint '1;32' "  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/${2:-dist/warpgate.sh} | bash -s -- --finalize-ssh"
     printf '\n\nSetup is saved. The temporary SSH rule remains in place until you approve removal.\n'
-}
-
-apply_ufw() {
-    local output
-    if ! output=$(ufw "$@" 2>&1); then
-        fail "UFW failed: $output"
-    fi
-}
-
-backup_ufw() {
-    local phase=$1 backup_dir
-    backup_dir=$(mktemp -d "$state_dir/ufw-$phase-XXXXXX") || fail 'Could not create UFW backup directory.'
-    if ! cp -a -- /etc/ufw "$backup_dir/ufw" ||
-        ! cp -a -- /etc/default/ufw "$backup_dir/default.ufw" ||
-        ! LC_ALL=C ufw status verbose > "$backup_dir/status.txt" ||
-        ! LC_ALL=C ufw show added > "$backup_dir/configured-rules.txt" ||
-        ! LC_ALL=C ufw show raw > "$backup_dir/live-rules.txt"; then
-        fail "UFW backup failed. Partial backup: $backup_dir"
-    fi
-    printf 'UFW backup: %s\n' "$backup_dir"
-}
-
-valid_port() {
-    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
 read_setup_connection() {

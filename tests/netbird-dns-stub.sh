@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-source src/lib/netbird.sh
+source src/lib/netbird/netbird.sh
 
 ss() {
     printf '%s\n' "$socket_rows"

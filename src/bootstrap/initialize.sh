@@ -138,7 +138,7 @@ bootstrap() {
             finalize_ssh "$connection" '[5/5] Finalize SSH access'
             ;;
         --setup)
-            [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
+            [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized. Use --status, --audit, or --harden instead.'
             open_terminal
             if [[ ! -f $state_dir/pending ]]; then
                 read_setup_connection "$connection" setup_connection
@@ -162,7 +162,6 @@ bootstrap() {
                 mapfile -t pending < "$state_dir/pending"
                 ssh_port=${pending[2]:-22}
             fi
-            header 'Security audit' >&3
             if ! security_audit text "$ssh_port"; then
                 warn 'One or more security audit checks reported an error. Review the output above.'
             fi

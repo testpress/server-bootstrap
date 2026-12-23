@@ -99,4 +99,22 @@ scan_status=1
 if audit_lynis > "$state_dir/audit"; then exit 1; fi
 grep -Fxq 'server_bootstrap_security_audit{check="lynis",status="error"} 1' "$state_dir/audit"
 
+# ufw_has_ssh_allow accepts both `ufw status` (ALLOW) and `ufw status verbose/numbered` (ALLOW IN).
+ufw_has_ssh_allow "22/tcp                     ALLOW       $warpgate_source # server-bootstrap-warpgate" "$warpgate_source" 22
+ufw_has_ssh_allow "22/tcp                     ALLOW IN    $warpgate_source # server-bootstrap-warpgate" "$warpgate_source" 22
+! ufw_has_ssh_allow "22/tcp                     ALLOW       192.0.2.15" "$warpgate_source" 22
+
+# Lynis summary extracts counts and warnings from a report file.
+cat > "$state_dir/lynis-report.dat" <<'EOF'
+hardening_index=67
+tests_executed=245
+warning[]=FILE-7524|Consider restricting file permissions|
+suggestion[]=SSH-7408|Consider hardening SSH configuration|
+EOF
+summary=$(print_lynis_summary "$state_dir/lynis-report.dat")
+grep -Fq 'Hardening index: 67' <<< "$summary"
+grep -Fq 'Tests performed: 245' <<< "$summary"
+grep -Fq 'Warnings: 1 | Suggestions: 1' <<< "$summary"
+grep -Fq 'FILE-7524: Consider restricting file permissions' <<< "$summary"
+
 printf 'Security lifecycle checks passed.\n'

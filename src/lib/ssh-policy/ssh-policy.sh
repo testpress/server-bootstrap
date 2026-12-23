@@ -196,7 +196,7 @@ ufw_has_ssh_allow() {
     local rules=$1 source=$2 port=$3
     awk -v source="$source" -v port="$port" '
         { sub(/ #.*/, ""); $1 = $1 }
-        $0 == port "/tcp ALLOW IN " source { found = 1 }
+        $0 == port "/tcp ALLOW " source || $0 == port "/tcp ALLOW IN " source { found = 1 }
         END { exit !found }
     ' <<< "$rules"
 }

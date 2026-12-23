@@ -8,19 +8,13 @@
 
 ## Bashly
 
-- Edit command definitions and handlers in `src/<script>/`. Use `initialize.sh` for script-specific functions and `src/lib/` for shared functions. Read `.agents/skills/bashly/SKILL.md` when changing a command or regenerating scripts.
-- Regenerate each changed command from the repository root. Use all six source directories after changing a shared partial. Include the generated `dist/` scripts with the source changes.
+- Edit command definitions and handlers in `src/<script>/`. Use `initialize.sh` or `src/<script>/lib/` for script-specific functions, `src/lib/core/` for functions shared by all scripts, and `src/lib/<module>/` for feature modules shared by a subset of scripts. Read `.agents/skills/bashly/SKILL.md` when changing a command or regenerating scripts.
+- Regenerate scripts from the repository root with `scripts/generate.sh` so each `dist/*.sh` bundles only the modules it uses. Include the generated `dist/` scripts with the source changes.
 
   ```bash
-  (
-      set -e
-      for source in bootstrap warpgate netbird docker node-exporter security-audit; do
-          docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
-              -e "BASHLY_SOURCE_DIR=src/$source" dannyben/bashly generate --env production
-      done
-  )
+  bash scripts/generate.sh
   ```
-- Setup and SSH finalization can cross a sudo boundary. When adding a helper or variable used across that boundary, update the definitions forwarded by `run_with_sudo` in `src/lib/server.sh`.
+- Setup and SSH finalization can cross a sudo boundary. When adding a helper or variable used across that boundary, update the definitions forwarded by `run_with_sudo` in `src/lib/core/server.sh`.
 - Validate generated scripts with `bash -n` and `--help`. Run the lifecycle and NetBird tests under `tests/` for setup, audit, or firewall changes. Use mocked host commands for verification.
 
 ## Server changes

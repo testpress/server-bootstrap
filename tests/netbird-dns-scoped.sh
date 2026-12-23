@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-source src/lib/netbird.sh
+source src/lib/netbird/netbird.sh
 
 domain_output='wt0: netbird.selfhosted'
 default_route_output='Link 2 (wt0): no'

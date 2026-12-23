@@ -2,9 +2,9 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-source src/lib/inline.sh
-source src/lib/output.sh
-source src/lib/netbird.sh
+source src/lib/core/inline.sh
+source src/lib/core/output.sh
+source src/lib/netbird/netbird.sh
 
 state_dir=$(mktemp -d)
 work=$state_dir/work

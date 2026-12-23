@@ -320,6 +320,119 @@ cyan_underlined() { print_in_color "\e[4;36m" "$*"; }
 black_underlined() { print_in_color "\e[4;30m" "$*"; }
 white_underlined() { print_in_color "\e[4;37m" "$*"; }
 
+colors_enabled() {
+    # Test the destination after redirection, including prompts written with >&3.
+    [[ -t 1 && -n ${TERM:-} && $TERM != dumb && -z ${NO_COLOR:-} ]]
+}
+
+paint() {
+    if colors_enabled; then
+        printf '\033[%sm%s\033[0m' "$1" "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+
+inline_bold() { paint 1 "$1"; }
+
+fail() {
+    { paint '1;31' 'Error:'; printf ' %s\n' "$*"; } >&2
+    exit 1
+}
+
+info() { paint 2 "$1"; printf '\n'; }
+success() { paint '1;32' '✔'; printf ' %s\n' "$1"; }
+warn() { paint '1;33' "$1"; printf '\n'; }
+
+header() {
+    printf '\n'
+    local title="━━━ $1 ━━━"
+    if colors_enabled; then
+        # Bashly's color helpers interpret backslash escapes.
+        cyan_bold "${title//\\/\\\\}"
+    else
+        printf '%s\n' "$title"
+    fi
+    printf '\n'
+}
+
+kv_line() {
+    local label
+    printf -v label '%-17s' "$1:"
+    printf '   '
+    paint 2 "$label"
+    inline_bold "$2"
+    printf '\n'
+}
+
+state_dir=/var/lib/server-bootstrap
+
+open_terminal() {
+    { exec 3<>/dev/tty; } 2>/dev/null || fail 'Run this script from an interactive terminal.'
+}
+
+record_step() {
+    printf '%s\n' "$1" >> "$state_dir/steps.log"
+}
+
+show_progress() {
+    printf 'Completed bootstrap steps:\n'
+    if [[ -s $state_dir/steps.log ]]; then
+        sed 's/^/  - /' "$state_dir/steps.log"
+    else
+        printf '  (none recorded)\n'
+    fi
+}
+
+warn_finalize() {
+    [[ -n ${SSH_CONNECTION:-} ]] || fail 'Run this from a fresh Warpgate SSH session.'
+    open_terminal
+    warn 'Sudo may prompt for the ubuntu password. Warpgate may record hidden input.' >&3
+}
+
+require_root() {
+    (( EUID == 0 )) || fail 'Run this script with sudo or as root.'
+    # shellcheck source=/dev/null
+    . /etc/os-release
+    [[ ${ID:-} == ubuntu ]] || fail 'This script requires Ubuntu.'
+    getent group sudo >/dev/null || fail 'The sudo group is missing.'
+}
+
+lock_bootstrap() {
+    umask 077
+    install -d -m 0700 "$state_dir"
+    exec 4>"$state_dir/lock"
+    flock -n 4 || fail 'Another bootstrap is running.'
+}
+
+run_with_sudo() {
+    local entry=$1 mode=$2 connection=$3
+    shift 3
+    # Send the loaded script to the privileged Bash process, with prompts on /dev/tty.
+    {
+        printf '%s\n' 'set +x' 'set -euo pipefail'
+        printf 'TERM=%q\nNO_COLOR=%q\n' "${TERM:-}" "${NO_COLOR:-}"
+        declare -p state_dir warpgate_source warpgate_key
+        declare -f fail open_terminal colors_enabled paint inline_bold print_in_color cyan_bold \
+            info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
+            read_setup_connection normalize_source_list read_ssh_sources show_listener_inventory \
+            read_service_allow_rules confirm_firewall_plan require_ufw_ownership ufw_has_ssh_allow harden_ssh \
+            enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
+            finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
+        if [[ $entry == bootstrap && $mode == --setup ]]; then
+            declare -f is_testpress_netbird_management netbird_command install_netbird netbird_profile_settings netbird_status \
+                netbird_resolver_target netbird_stub_listening netbird_resolved_dropin netbird_resolv_conf_nameservers \
+                netbird_ensure_resolved_upstreams set_netbird_resolver_link restore_netbird_resolver \
+                netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
+                enroll_netbird verify_netbird_peer_dns netbird_setup \
+                docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup \
+                audit_result print_lynis_summary audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
+                lynis_remediation lynis_scan lynis_report_has_test lynis_managed_file_fix lynis_plan_fixes lynis_apply_fix
+        fi
+        printf '%s "$@"\n' "$entry"
+    } | sudo bash -s -- "$mode" "$connection"
+}
+
 docker_on_host() {
     env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
         docker --host unix:///var/run/docker.sock "$@"
@@ -341,21 +454,6 @@ docker_setup() (
     docker_on_host info >/dev/null || fail 'Docker is installed, but its local daemon is unavailable.'
     success 'Docker is ready.'
 )
-
-colors_enabled() {
-    # Test the destination after redirection, including prompts written with >&3.
-    [[ -t 1 && -n ${TERM:-} && $TERM != dumb && -z ${NO_COLOR:-} ]]
-}
-
-paint() {
-    if colors_enabled; then
-        printf '\033[%sm%s\033[0m' "$1" "$2"
-    else
-        printf '%s' "$2"
-    fi
-}
-
-inline_bold() { paint 1 "$1"; }
 
 is_testpress_netbird_management() {
     case $1 in
@@ -991,242 +1089,28 @@ node_exporter_setup() (
     fail "Node Exporter did not serve metrics. Check docker logs $name for details."
 )
 
-fail() {
-    { paint '1;31' 'Error:'; printf ' %s\n' "$*"; } >&2
-    exit 1
-}
-
-info() { paint 2 "$1"; printf '\n'; }
-success() { paint '1;32' '✔'; printf ' %s\n' "$1"; }
-warn() { paint '1;33' "$1"; printf '\n'; }
-
-header() {
-    printf '\n'
-    local title="━━━ $1 ━━━"
-    if colors_enabled; then
-        # Bashly's color helpers interpret backslash escapes.
-        cyan_bold "${title//\\/\\\\}"
-    else
-        printf '%s\n' "$title"
-    fi
-    printf '\n'
-}
-
-kv_line() {
-    local label
-    printf -v label '%-17s' "$1:"
-    printf '   '
-    paint 2 "$label"
-    inline_bold "$2"
-    printf '\n'
-}
-
-audit_result() {
-    local check=$1 status=$2
-    if [[ $format == prometheus ]]; then
-        printf 'server_bootstrap_security_audit{check="%s",status="%s"} 1\n' "$check" "$status"
-    else
-        printf '%-28s %s\n' "$check" "$status"
+apply_ufw() {
+    local output
+    if ! output=$(ufw "$@" 2>&1); then
+        fail "UFW failed: $output"
     fi
 }
 
-audit_lynis() {
-    local status=0 report=/var/log/lynis-report.dat
-    if ! command -v lynis >/dev/null; then
-        audit_result lynis missing
-        return
+backup_ufw() {
+    local phase=$1 backup_dir
+    backup_dir=$(mktemp -d "$state_dir/ufw-$phase-XXXXXX") || fail 'Could not create UFW backup directory.'
+    if ! cp -a -- /etc/ufw "$backup_dir/ufw" ||
+        ! cp -a -- /etc/default/ufw "$backup_dir/default.ufw" ||
+        ! LC_ALL=C ufw status verbose > "$backup_dir/status.txt" ||
+        ! LC_ALL=C ufw show added > "$backup_dir/configured-rules.txt" ||
+        ! LC_ALL=C ufw show raw > "$backup_dir/live-rules.txt"; then
+        fail "UFW backup failed. Partial backup: $backup_dir"
     fi
-    lynis audit system --quick --report-file "$report" >&2 || status=$?
-    case $status in
-        0|78)
-            if (( status == 78 )) || grep -Fq 'warning[]=' "$report"; then
-                audit_result lynis warning
-            else
-                audit_result lynis completed
-            fi
-            ;;
-        *)
-            audit_result lynis error
-            return 1
-            ;;
-    esac
+    printf 'UFW backup: %s\n' "$backup_dir"
 }
 
-audit_docker_bench() {
-    local bench
-    if ! command -v docker >/dev/null; then
-        audit_result docker_bench not_applicable
-    elif ! bench=$(command -v docker-bench-security.sh); then
-        audit_result docker_bench missing
-    elif env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
-        "$bench" -l "$report_dir/docker-bench" >&2; then
-        audit_result docker_bench completed
-    else
-        audit_result docker_bench error
-        return 1
-    fi
-}
-
-audit_netbird() {
-    local profile status
-    local -a config connection
-    if ! command -v netbird >/dev/null; then
-        audit_result netbird missing
-        return
-    fi
-    if ! profile=$(netbird_profile_settings) || ! status=$(netbird_status); then
-        audit_result netbird error
-        return 1
-    fi
-    mapfile -t config <<< "$profile"
-    mapfile -t connection <<< "$status"
-    if is_testpress_netbird_management "${config[0]:-}" &&
-        is_testpress_netbird_management "${connection[1]:-}" &&
-        [[ ${config[3]:-} == ready && ${connection[0]:-} == Connected &&
-        -n ${connection[2]:-} && ${connection[3]:-} == ssh-disabled ]] &&
-        [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] &&
-        netbird_dns_is_scoped "${config[1]}" >/dev/null 2>&1; then
-        audit_result netbird pass
-    else
-        audit_result netbird warning
-    fi
-}
-
-audit_testpress_firewall() {
-    local port=$1 rules groups home
-    if ! command -v ufw >/dev/null; then
-        audit_result ufw missing
-    elif ! rules=$(LC_ALL=C ufw status); then
-        audit_result ufw error
-        return 1
-    elif grep -Fxq 'Status: active' <<< "$rules" && grep -Fxq 'IPV6=yes' /etc/default/ufw &&
-        systemctl is-enabled --quiet ufw.service && (require_ufw_ownership) 2>/dev/null; then
-        audit_result ufw pass
-    else
-        audit_result ufw warning
-    fi
-
-    if grep -Fxq 'Status: active' <<< "${rules:-}" && ufw_has_ssh_allow "$rules" "$warpgate_source" "$port"; then
-        audit_result warpgate_ssh_allow pass
-    else
-        audit_result warpgate_ssh_allow warning
-    fi
-    if groups=$(id -nG ubuntu 2>/dev/null) && [[ " $groups " == *' sudo '* ]] &&
-        home=$(getent passwd ubuntu | cut -d: -f6) && [[ $home == /* && $home != / ]] &&
-        runuser -u ubuntu -- grep -Fxq -- "from=\"$warpgate_source\" $warpgate_key warpgate" \
-            "$home/.ssh/authorized_keys" 2>/dev/null; then
-        audit_result warpgate_account_key pass
-    else
-        audit_result warpgate_account_key warning
-    fi
-    if command -v ufw >/dev/null && node_exporter_firewall_ready 65.21.236.56; then
-        audit_result monitoring_firewall pass
-    else
-        audit_result monitoring_firewall warning
-    fi
-}
-
-security_audit() (
-    local format=$1 port=$2 report_dir=/var/log/server-bootstrap-audit failed=0
-    require_root
-    valid_port "$port" || fail 'Invalid SSH port.'
-    umask 077
-    install -d -m 0700 "$report_dir" || fail 'Could not prepare the audit report directory.'
-    exec 4>"$report_dir/lock"
-    flock -n 4 || fail 'Another security audit is running.'
-
-    if [[ $format == prometheus ]]; then
-        printf '# HELP server_bootstrap_security_audit Latest result of a server security check.\n'
-        printf '# TYPE server_bootstrap_security_audit gauge\n'
-    fi
-    audit_lynis || failed=1
-    audit_docker_bench || failed=1
-    audit_testpress_firewall "$port" || failed=1
-    audit_netbird || failed=1
-    return "$failed"
-)
-
-state_dir=/var/lib/server-bootstrap
-
-open_terminal() {
-    { exec 3<>/dev/tty; } 2>/dev/null || fail 'Run this script from an interactive terminal.'
-}
-
-record_step() {
-    printf '%s\n' "$1" >> "$state_dir/steps.log"
-}
-
-show_progress() {
-    printf 'Completed bootstrap steps:\n'
-    if [[ -s $state_dir/steps.log ]]; then
-        sed 's/^/  - /' "$state_dir/steps.log"
-    else
-        printf '  (none recorded)\n'
-    fi
-}
-
-warn_finalize() {
-    [[ -n ${SSH_CONNECTION:-} ]] || fail 'Run this from a fresh Warpgate SSH session.'
-    open_terminal
-    warn 'Sudo may prompt for the ubuntu password. Warpgate may record hidden input.' >&3
-}
-
-require_root() {
-    (( EUID == 0 )) || fail 'Run this script with sudo or as root.'
-    # shellcheck source=/dev/null
-    . /etc/os-release
-    [[ ${ID:-} == ubuntu ]] || fail 'This script requires Ubuntu.'
-    getent group sudo >/dev/null || fail 'The sudo group is missing.'
-}
-
-lock_bootstrap() {
-    umask 077
-    install -d -m 0700 "$state_dir"
-    exec 4>"$state_dir/lock"
-    flock -n 4 || fail 'Another bootstrap is running.'
-}
-
-run_with_sudo() {
-    local entry=$1 mode=$2 connection=$3
-    shift 3
-    # Send the loaded script to the privileged Bash process, with prompts on /dev/tty.
-    {
-        printf '%s\n' 'set +x' 'set -euo pipefail'
-        printf 'TERM=%q\nNO_COLOR=%q\n' "${TERM:-}" "${NO_COLOR:-}"
-        declare -p state_dir warpgate_source warpgate_key
-        declare -f fail open_terminal colors_enabled paint inline_bold print_in_color cyan_bold \
-            info success warn header kv_line record_step show_progress valid_ipv4 valid_port \
-            read_setup_connection normalize_source_list read_ssh_sources show_listener_inventory \
-            read_service_allow_rules confirm_firewall_plan require_ufw_ownership ufw_has_ssh_allow harden_ssh \
-            enroll_warpgate_key apply_ufw backup_ufw require_pristine_ufw stage_ssh print_warpgate_setup \
-            finalize_ssh require_root lock_bootstrap warn_finalize run_with_sudo "$entry" "$@"
-        if [[ $entry == bootstrap && $mode == --setup ]]; then
-            declare -f is_testpress_netbird_management netbird_command install_netbird netbird_profile_settings netbird_status \
-                netbird_resolver_target netbird_stub_listening netbird_resolved_dropin netbird_resolv_conf_nameservers \
-                netbird_ensure_resolved_upstreams set_netbird_resolver_link restore_netbird_resolver \
-                netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
-                enroll_netbird verify_netbird_peer_dns netbird_setup \
-                docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup \
-                audit_result audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
-                lynis_remediation lynis_scan lynis_report_has_test lynis_managed_file_fix lynis_plan_fixes lynis_apply_fix
-        fi
-        printf '%s "$@"\n' "$entry"
-    } | sudo bash -s -- "$mode" "$connection"
-}
-
-setup_mode() {
-    local flag selected=
-    for flag in --setup --audit --harden --status --finalize-ssh; do
-        if [[ -n ${args[$flag]:-} ]]; then
-            [[ -z $selected ]] || fail 'Choose only one operation.'
-            selected=$flag
-        fi
-    done
-
-    if [[ -n ${args[ssh_connection]+x} && $selected != --setup && $selected != --finalize-ssh ]]; then
-        fail 'Specify --setup or --finalize-ssh when passing SSH connection details.'
-    fi
-    printf '%s\n' "${selected:---setup}"
+valid_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
 warpgate_source=46.62.209.94
@@ -1427,7 +1311,7 @@ ufw_has_ssh_allow() {
     local rules=$1 source=$2 port=$3
     awk -v source="$source" -v port="$port" '
         { sub(/ #.*/, ""); $1 = $1 }
-        $0 == port "/tcp ALLOW IN " source { found = 1 }
+        $0 == port "/tcp ALLOW " source || $0 == port "/tcp ALLOW IN " source { found = 1 }
         END { exit !found }
     ' <<< "$rules"
 }
@@ -1470,6 +1354,21 @@ harden_ssh() {
         apply_ufw allow from "$source" to any port "$port" proto tcp comment server-bootstrap-ssh-allow
     done
     printf 'Keep this session open and verify SSH from Warpgate and any newly allowed source in a separate session.\n'
+}
+
+setup_mode() {
+    local flag selected=
+    for flag in --setup --audit --harden --status --finalize-ssh; do
+        if [[ -n ${args[$flag]:-} ]]; then
+            [[ -z $selected ]] || fail 'Choose only one operation.'
+            selected=$flag
+        fi
+    done
+
+    if [[ -n ${args[ssh_connection]+x} && $selected != --setup && $selected != --finalize-ssh ]]; then
+        fail 'Specify --setup or --finalize-ssh when passing SSH connection details.'
+    fi
+    printf '%s\n' "${selected:---setup}"
 }
 
 valid_ipv4() {
@@ -1557,30 +1456,6 @@ print_warpgate_setup() {
     printf '\n\nThen run this on the target:\n\n'
     paint '1;32' "  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/${2:-dist/warpgate.sh} | bash -s -- --finalize-ssh"
     printf '\n\nSetup is saved. The temporary SSH rule remains in place until you approve removal.\n'
-}
-
-apply_ufw() {
-    local output
-    if ! output=$(ufw "$@" 2>&1); then
-        fail "UFW failed: $output"
-    fi
-}
-
-backup_ufw() {
-    local phase=$1 backup_dir
-    backup_dir=$(mktemp -d "$state_dir/ufw-$phase-XXXXXX") || fail 'Could not create UFW backup directory.'
-    if ! cp -a -- /etc/ufw "$backup_dir/ufw" ||
-        ! cp -a -- /etc/default/ufw "$backup_dir/default.ufw" ||
-        ! LC_ALL=C ufw status verbose > "$backup_dir/status.txt" ||
-        ! LC_ALL=C ufw show added > "$backup_dir/configured-rules.txt" ||
-        ! LC_ALL=C ufw show raw > "$backup_dir/live-rules.txt"; then
-        fail "UFW backup failed. Partial backup: $backup_dir"
-    fi
-    printf 'UFW backup: %s\n' "$backup_dir"
-}
-
-valid_port() {
-    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
 read_setup_connection() {
@@ -1791,6 +1666,180 @@ finalize_ssh() {
     LC_ALL=C ufw status numbered
     printf '\nAll other incoming traffic is denied by the default incoming policy.\n'
 }
+
+audit_result() {
+    local check=$1 status=$2 detail=${3:-}
+    if [[ $format == prometheus ]]; then
+        printf 'server_bootstrap_security_audit{check="%s",status="%s"} 1\n' "$check" "$status"
+    else
+        case $status in
+            pass|completed) pass_count=$((pass_count + 1)) ;;
+            warning) warn_count=$((warn_count + 1)) ;;
+            missing) missing_count=$((missing_count + 1)) ;;
+            error) error_count=$((error_count + 1)) ;;
+        esac
+        if [[ -n $detail ]]; then
+            printf '  %-24s %-14s — %s\n' "$check" "$status" "$detail"
+        else
+            printf '  %-24s %s\n' "$check" "$status"
+        fi
+    fi
+}
+
+print_lynis_summary() {
+    local report=$1 index tests warnings suggestions
+    [[ -f $report ]] || return 0
+    index=$(awk -F= '$1 == "hardening_index" { print $2; exit }' "$report")
+    tests=$(awk -F= '$1 == "tests_executed" { print $2; exit }' "$report")
+    warnings=$(grep -c '^warning\[\]=' "$report" || true)
+    suggestions=$(grep -c '^suggestion\[\]=' "$report" || true)
+    printf '\nLynis summary (%s):\n' "$report"
+    [[ -z $index ]] || printf '  • Hardening index: %s\n' "$index"
+    [[ -z $tests ]] || printf '  • Tests performed: %s\n' "$tests"
+    printf '  • Warnings: %s | Suggestions: %s\n' "$warnings" "$suggestions"
+    if (( warnings > 0 )); then
+        printf '  • Warnings reported:\n'
+        awk -F'[=|]' '/^warning\[\]=/ { print "    - " $2 ": " $3 }' "$report" | head -n 10
+        if (( warnings > 10 )); then
+            printf '    ... (%d more in %s)\n' "$((warnings - 10))" "$report"
+        fi
+    fi
+}
+
+audit_lynis() {
+    local status=0 report=/var/log/lynis-report.dat
+    if ! command -v lynis >/dev/null; then
+        lynis_missing=1
+        audit_result lynis missing 'Not installed (install with: sudo apt-get install -y lynis)'
+        return
+    fi
+    lynis audit system --quick --report-file "$report" >&2 || status=$?
+    case $status in
+        0|78)
+            lynis_report_file=$report
+            if (( status == 78 )) || grep -Fq 'warning[]=' "$report"; then
+                audit_result lynis warning "Review warnings and suggestions in $report"
+            else
+                audit_result lynis completed "No warnings reported ($report)"
+            fi
+            ;;
+        *)
+            audit_result lynis error "Lynis failed with exit status $status"
+            return 1
+            ;;
+    esac
+}
+
+audit_docker_bench() {
+    local bench
+    if ! command -v docker >/dev/null; then
+        audit_result docker_bench not_applicable 'Docker is not installed'
+    elif ! bench=$(command -v docker-bench-security.sh); then
+        audit_result docker_bench missing 'docker-bench-security.sh is not installed'
+    elif env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+        "$bench" -l "$report_dir/docker-bench" >&2; then
+        audit_result docker_bench completed "Report saved under $report_dir/docker-bench"
+    else
+        audit_result docker_bench error 'Docker Bench scan failed'
+        return 1
+    fi
+}
+
+audit_netbird() {
+    local profile status
+    local -a config connection
+    if ! command -v netbird >/dev/null; then
+        audit_result netbird missing 'Not installed (optional; install with dist/netbird.sh)'
+        return
+    fi
+    if ! profile=$(netbird_profile_settings) || ! status=$(netbird_status); then
+        audit_result netbird error 'Could not read NetBird profile or daemon status'
+        return 1
+    fi
+    mapfile -t config <<< "$profile"
+    mapfile -t connection <<< "$status"
+    if is_testpress_netbird_management "${config[0]:-}" &&
+        is_testpress_netbird_management "${connection[1]:-}" &&
+        [[ ${config[3]:-} == ready && ${connection[0]:-} == Connected &&
+        -n ${connection[2]:-} && ${connection[3]:-} == ssh-disabled ]] &&
+        [[ $(netbird_resolver_target) == /run/systemd/resolve/stub-resolv.conf ]] &&
+        netbird_dns_is_scoped "${config[1]}" >/dev/null 2>&1; then
+        audit_result netbird pass 'Connected with split DNS and firewall enabled'
+    else
+        audit_result netbird warning 'Check NetBird connection, firewall, or split DNS settings'
+    fi
+}
+
+audit_testpress_firewall() {
+    local port=$1 rules groups home
+    if ! command -v ufw >/dev/null; then
+        audit_result ufw missing 'UFW is not installed'
+    elif ! rules=$(LC_ALL=C ufw status); then
+        audit_result ufw error 'Could not read UFW status'
+        return 1
+    elif grep -Fxq 'Status: active' <<< "$rules" && grep -Fxq 'IPV6=yes' /etc/default/ufw &&
+        systemctl is-enabled --quiet ufw.service && (require_ufw_ownership) 2>/dev/null; then
+        audit_result ufw pass 'Active, boot-enabled, IPv6 enabled'
+    else
+        audit_result ufw warning 'UFW should be active, boot-enabled, IPv6 enabled, without standalone nftables'
+    fi
+
+    if grep -Fxq 'Status: active' <<< "${rules:-}" && ufw_has_ssh_allow "$rules" "$warpgate_source" "$port"; then
+        audit_result warpgate_ssh_allow pass "TCP/$port allowed from $warpgate_source"
+    else
+        audit_result warpgate_ssh_allow warning "Missing TCP/$port allow rule from $warpgate_source"
+    fi
+    if groups=$(id -nG ubuntu 2>/dev/null) && [[ " $groups " == *' sudo '* ]] &&
+        home=$(getent passwd ubuntu | cut -d: -f6) && [[ $home == /* && $home != / ]] &&
+        runuser -u ubuntu -- grep -Fxq -- "from=\"$warpgate_source\" $warpgate_key warpgate" \
+            "$home/.ssh/authorized_keys" 2>/dev/null; then
+        audit_result warpgate_account_key pass 'ubuntu has sudo and restricted Warpgate key'
+    else
+        audit_result warpgate_account_key warning 'Verify ubuntu sudo membership and Warpgate authorized_keys entry'
+    fi
+    if command -v ufw >/dev/null && node_exporter_firewall_ready 65.21.236.56; then
+        audit_result monitoring_firewall pass 'TCP/9100 restricted to 65.21.236.56'
+    else
+        audit_result monitoring_firewall warning 'TCP/9100 monitoring rules are missing or out of order'
+    fi
+}
+
+security_audit() (
+    local format=$1 port=$2 report_dir=/var/log/server-bootstrap-audit failed=0
+    local pass_count=0 warn_count=0 missing_count=0 error_count=0
+    local lynis_missing=0 lynis_report_file=
+    require_root
+    valid_port "$port" || fail 'Invalid SSH port.'
+    umask 077
+    install -d -m 0700 "$report_dir" || fail 'Could not prepare the audit report directory.'
+    exec 4>"$report_dir/lock"
+    flock -n 4 || fail 'Another security audit is running.'
+
+    if [[ $format == prometheus ]]; then
+        printf '# HELP server_bootstrap_security_audit Latest result of a server security check.\n'
+        printf '# TYPE server_bootstrap_security_audit gauge\n'
+    else
+        header 'Security audit'
+    fi
+    audit_lynis || failed=1
+    audit_docker_bench || failed=1
+    audit_testpress_firewall "$port" || failed=1
+    audit_netbird || failed=1
+    if [[ $format != prometheus ]]; then
+        if [[ -n $lynis_report_file ]]; then
+            print_lynis_summary "$lynis_report_file"
+        fi
+        printf '\nSummary:\n'
+        printf '  • Passed: %d | Warnings: %d | Missing: %d | Errors: %d\n' \
+            "$pass_count" "$warn_count" "$missing_count" "$error_count"
+        if (( lynis_missing )); then
+            printf '  • Lynis did not run because it is not installed.\n'
+            printf '    Install it with: sudo apt-get install -y lynis\n'
+            printf '    Then re-run:     sudo dist/security-audit.sh\n'
+        fi
+    fi
+    return "$failed"
+)
 
 parse_requirements() {
   local key
@@ -2035,7 +2084,7 @@ initialize() {
               finalize_ssh "$connection" '[5/5] Finalize SSH access'
               ;;
           --setup)
-              [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized.'
+              [[ ! -f $state_dir/completed ]] || fail 'SSH setup has already been finalized. Use --status, --audit, or --harden instead.'
               open_terminal
               if [[ ! -f $state_dir/pending ]]; then
                   read_setup_connection "$connection" setup_connection
@@ -2059,7 +2108,6 @@ initialize() {
                   mapfile -t pending < "$state_dir/pending"
                   ssh_port=${pending[2]:-22}
               fi
-              header 'Security audit' >&3
               if ! security_audit text "$ssh_port"; then
                   warn 'One or more security audit checks reported an error. Review the output above.'
               fi
