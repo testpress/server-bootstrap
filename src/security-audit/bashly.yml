@@ -1,0 +1,2 @@
+name: security-audit.sh
+help: Run a local security audit on Ubuntu using Lynis.

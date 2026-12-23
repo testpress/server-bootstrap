@@ -9,6 +9,7 @@
 | Install Docker separately | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/docker.sh \| sudo bash` |
 | Set up Node Exporter separately, installing Docker if needed | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/node-exporter.sh \| sudo bash` |
 | Set up NetBird separately | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/netbird.sh \| sudo bash` |
+| Run a server security audit | `curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/dist/security-audit.sh \| sudo bash` |
 | Restore the resolver link saved by NetBird setup from a local checkout | `sudo bash dist/netbird.sh --rollback-dns` |
 
 For Warpgate setup, start from the provisioning console or an unrecorded IPv4 SSH session. Use Ubuntu with no existing UFW policy. If UFW is installed, it must have `IPV6=yes` in `/etc/default/ufw`. Keep the original session open until finalization succeeds. Warpgate may record sudo password input.
@@ -20,6 +21,16 @@ Bootstrap offers Node Exporter after Warpgate. Standalone setup requires active,
 The Docker script installs Ubuntu’s `docker.io` package on hosts without Docker and uses the existing local Docker daemon otherwise. Node Exporter calls the same installer when needed.
 
 From the monitoring server, check `curl --noproxy '*' --fail --max-time 5 http://<server-ip>:9100/metrics`. The request should return Node Exporter metrics. From a different remote address, the connection should fail.
+
+## After bootstrap
+
+Run the server security audit after bootstrap and any additional service setup. On an existing Ubuntu server, run it on its own whenever you need a fresh audit. From a local checkout:
+
+```bash
+sudo bash dist/security-audit.sh
+```
+
+The command installs Lynis from Ubuntu's package repository if needed and saves the report to `/var/log/lynis-report.dat`. Findings are advisory. Installation or audit failures exit with an error.
 
 ## Add or edit scripts
 
@@ -34,7 +45,7 @@ From the repository root, regenerate all scripts:
 ```bash
 (
     set -e
-    for source in bootstrap warpgate netbird docker node-exporter; do
+    for source in bootstrap warpgate netbird docker node-exporter security-audit; do
         docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:/app" \
             -e "BASHLY_SOURCE_DIR=src/$source" dannyben/bashly generate --env production
     done
