@@ -75,6 +75,11 @@ print_warpgate_setup() {
     printf '\n   Click Update configuration. Have an admin grant the appropriate access role.\n\n'
     info 'If Check host key is unavailable, save with roles unset, then reopen the target.'
     info 'If you lack access, share these details with an admin or target-adder.'
+    printf '\nPress Enter after the Warpgate target is added (Ctrl+C to finish later): ' >&3
+    if ! IFS= read -r _ <&3; then
+        printf '\nSetup is saved. Re-run this script later to see the finalization command.\n'
+        return 0
+    fi
     header 'NEXT: Run finalization from Warpgate'
     printf '%s\n' \
         'Keep this admin session open. Once the target is trusted and access is granted,' \

@@ -329,4 +329,25 @@ backup before-setup
 apply allow from $warpgate_source to any port 22 proto tcp comment server-bootstrap-warpgate
 EXPECTED
 
+# print_warpgate_setup waits for Enter before showing the finalize command.
+printf '%s\n' "$warpgate_source" 192.0.2.15 22 10.0.0.2 > "$state_dir/pending"
+ssh-keygen() { printf '256 SHA256:testfingerprint comment\n'; }
+read() {
+    case ${!#} in
+        _) builtin read "$@" <&7 ;;
+        *) builtin read "$@" ;;
+    esac
+}
+: > "$work/input"
+output=$(open_terminal; print_warpgate_setup 'Create target' dist/bootstrap.sh)
+grep -Fq 'Target IPv4' <<< "$output"
+! grep -Fq -- '--finalize-ssh' <<< "$output"
+grep -Fq 'Setup is saved.' <<< "$output"
+
+printf '\n' > "$work/input"
+output=$(open_terminal; print_warpgate_setup 'Create target' dist/bootstrap.sh)
+grep -Fq 'NEXT: Run finalization from Warpgate' <<< "$output"
+grep -Fq 'ssh -p 2222' <<< "$output"
+grep -Fq 'dist/bootstrap.sh | bash -s -- --finalize-ssh' <<< "$output"
+
 printf 'Existing server onboarding checks passed.\n'
