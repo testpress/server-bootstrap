@@ -57,8 +57,8 @@ read_ssh_sources() {
 
 confirm_firewall_plan() {
     local phase=$1 answer
-    printf 'A UFW backup will be saved under %s/ufw-%s-*.\n' "$state_dir" "$phase" >&3
-    printf 'Apply the firewall changes shown above? [y/N] ' >&3
+    printf '\nBackup location: %s/ufw-%s-*\n' "$state_dir" "$phase" >&3
+    printf 'Apply these firewall changes? [y/N] ' >&3
     IFS= read -r answer <&3 && [[ ${answer,,} == y || ${answer,,} == yes ]]
 }
 

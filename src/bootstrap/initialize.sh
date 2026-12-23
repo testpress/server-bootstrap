@@ -100,13 +100,25 @@ offer_setup() {
     return 0
 }
 
+offer_hardening() {
+    header 'Optional hardening' >&3
+    printf 'Hardening would run these checks and changes (you confirm before anything is modified):\n' >&3
+    printf '  • Run a fresh Lynis audit and check permissions/ownership on server-bootstrap-managed files (FILE-7524):\n' >&3
+    printf '    - %s (root:root 700)\n' "$state_dir" >&3
+    printf '    - %s (root:root 644, if present)\n' "$(netbird_resolved_dropin)" >&3
+    printf '  • Show current vs proposed values and impact before applying any fix.\n' >&3
+    printf '  • Re-run Lynis to confirm cleared findings. Unmapped findings remain advisory.\n' >&3
+    printf '  • Extra SSH allow rules can be added after --finalize-ssh via dist/bootstrap.sh --harden.\n' >&3
+    offer_setup 'Run hardening now?' lynis_remediation
+}
+
 bootstrap() {
-    local mode=$1 connection=$2 optional_result=0
-    local -a setup_connection
+    local mode=$1 connection=$2 optional_result=0 ssh_port=22
+    local -a setup_connection pending
     if (( EUID != 0 )); then
         case $mode in
             --setup)
-                run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_setup
+                run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_setup offer_hardening
                 return
                 ;;
             --finalize-ssh)
@@ -145,6 +157,17 @@ bootstrap() {
             if ! offer_setup 'Set up Node Exporter for Testpress monitoring?' node_exporter_setup; then
                 optional_result=1
                 warn 'Node Exporter setup did not complete. Resume later with dist/node-exporter.sh.'
+            fi
+            if [[ -f $state_dir/pending ]]; then
+                mapfile -t pending < "$state_dir/pending"
+                ssh_port=${pending[2]:-22}
+            fi
+            header 'Security audit' >&3
+            if ! security_audit text "$ssh_port"; then
+                warn 'One or more security audit checks reported an error. Review the output above.'
+            fi
+            if ! offer_hardening; then
+                warn 'Hardening did not complete. Run dist/bootstrap.sh --harden later to retry.'
             fi
             print_warpgate_setup '[4/5] Create the Warpgate SSH target' dist/bootstrap.sh
             return "$optional_result"

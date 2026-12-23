@@ -1206,7 +1206,9 @@ run_with_sudo() {
                 netbird_ensure_resolved_upstreams set_netbird_resolver_link restore_netbird_resolver \
                 netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
                 enroll_netbird verify_netbird_peer_dns netbird_setup \
-                docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup
+                docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup \
+                audit_result audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
+                lynis_remediation lynis_scan lynis_report_has_test lynis_managed_file_fix lynis_plan_fixes lynis_apply_fix
         fi
         printf '%s "$@"\n' "$entry"
     } | sudo bash -s -- "$mode" "$connection"
@@ -1286,8 +1288,8 @@ read_ssh_sources() {
 
 confirm_firewall_plan() {
     local phase=$1 answer
-    printf 'A UFW backup will be saved under %s/ufw-%s-*.\n' "$state_dir" "$phase" >&3
-    printf 'Apply the firewall changes shown above? [y/N] ' >&3
+    printf '\nBackup location: %s/ufw-%s-*\n' "$state_dir" "$phase" >&3
+    printf 'Apply these firewall changes? [y/N] ' >&3
     IFS= read -r answer <&3 && [[ ${answer,,} == y || ${answer,,} == yes ]]
 }
 
@@ -1616,8 +1618,8 @@ require_pristine_ufw() {
 
 stage_ssh() {
     local setup_source=$1 target=$2 port=$3
-    local source item proto svc_port
-    local -a sources service_rules=() planned=()
+    local source item proto svc_port comment kind label answer key temp_setup_source=
+    local -a sources service_rules=() planned=() more_rules=()
     header "${4:-Warpgate and firewall}" >&3
 
     printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
@@ -1625,7 +1627,7 @@ stage_ssh() {
     require_pristine_ufw
     show_listener_inventory
 
-    printf '\nFirewall setup will enable UFW (deny incoming, allow outgoing).\n' >&3
+    printf '\nFirewall setup will enable UFW (deny all other incoming traffic, allow outgoing).\n' >&3
     printf 'SSH access from Warpgate (%s) is always allowed' "$warpgate_source" >&3
     if [[ -n $setup_source && $setup_source != "$warpgate_source" ]]; then
         printf '; your current IP (%s) is allowed temporarily until --finalize-ssh.\n' "$setup_source" >&3
@@ -1635,66 +1637,82 @@ stage_ssh() {
     read_ssh_sources sources
     read_service_allow_rules service_rules
 
-    planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
-    for source in "${sources[@]}"; do
-        [[ $source != "$warpgate_source" ]] || continue
-        planned+=("tcp|$port|$source|server-bootstrap-ssh-allow|permanent|Additional SSH source")
-    done
-    local temp_setup_source=
-    if [[ -n $setup_source && $setup_source != "$warpgate_source" && " ${sources[*]} " != *" $setup_source "* ]]; then
-        temp_setup_source=$setup_source
-        planned+=("tcp|$port|$setup_source|server-bootstrap-temporary|temporary|Current setup SSH source (remove with --finalize-ssh)")
-    fi
-    for item in "${service_rules[@]}"; do
-        IFS='|' read -r proto svc_port source <<< "$item"
-        planned+=("$proto|$svc_port|$source|server-bootstrap-service|permanent|Selected service")
-    done
+    while :; do
+        planned=()
+        temp_setup_source=
+        planned+=("tcp|$port|$warpgate_source|server-bootstrap-warpgate|permanent|Warpgate SSH")
+        for source in "${sources[@]}"; do
+            [[ $source != "$warpgate_source" ]] || continue
+            planned+=("tcp|$port|$source|server-bootstrap-ssh-allow|permanent|Additional SSH source")
+        done
+        if [[ -n $setup_source && $setup_source != "$warpgate_source" && " ${sources[*]} " != *" $setup_source "* ]]; then
+            temp_setup_source=$setup_source
+            planned+=("tcp|$port|$setup_source|server-bootstrap-temporary|temporary|Your current SSH IP, remove with --finalize-ssh")
+        fi
+        for item in "${service_rules[@]}"; do
+            IFS='|' read -r proto svc_port source <<< "$item"
+            planned+=("$proto|$svc_port|$source|server-bootstrap-service|permanent|Selected service")
+        done
 
-    # Keep the first rule when SSH and service selections overlap.
-    local -a deduped=()
-    local -A seen_rule=()
-    for item in "${planned[@]}"; do
-        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
-        local key="$proto|$svc_port|$source"
-        if [[ -n ${seen_rule[$key]:-} ]]; then
-            continue
-        fi
-        seen_rule[$key]=1
-        deduped+=("$item")
-    done
-    planned=("${deduped[@]}")
+        # Keep the first rule when SSH and service selections overlap.
+        local -a deduped=()
+        local -A seen_rule=()
+        for item in "${planned[@]}"; do
+            IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+            key="$proto|$svc_port|$source"
+            if [[ -n ${seen_rule[$key]:-} ]]; then
+                continue
+            fi
+            seen_rule[$key]=1
+            deduped+=("$item")
+        done
+        planned=("${deduped[@]}")
 
-    local -A has_any=() has_specific=()
-    for item in "${planned[@]}"; do
-        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
-        if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
-            has_any["$proto|$svc_port"]=1
-        else
-            has_specific["$proto|$svc_port"]=1
-        fi
-    done
-    for item in "${!has_any[@]}"; do
-        if [[ -n ${has_specific[$item]:-} ]]; then
-            warn "Unrestricted and specific sources were both selected for ${item//|//}; UFW applies broader rules first."
-        fi
-    done
+        local -A has_any=() has_specific=()
+        for item in "${planned[@]}"; do
+            IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+            if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
+                has_any["$proto|$svc_port"]=1
+            else
+                has_specific["$proto|$svc_port"]=1
+            fi
+        done
+        for item in "${!has_any[@]}"; do
+            if [[ -n ${has_specific[$item]:-} ]]; then
+                warn "Unrestricted and specific sources were both selected for ${item//|//}; UFW applies broader rules first."
+            fi
+        done
 
-    header 'Planned firewall changes' >&3
-    printf 'Enable UFW with default deny incoming and allow outgoing.\n' >&3
-    printf 'No firewall changes will be applied until you confirm.\n' >&3
-    for item in "${planned[@]}"; do
-        IFS='|' read -r proto svc_port source comment kind label <<< "$item"
-        if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
-            printf 'Allow %s %s from any (unrestricted) [%s] (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
-            printf '  Unrestricted access is explicitly requested for %s/%s.\n' "${proto^^}" "$svc_port" >&3
-        else
-            printf 'Allow %s %s from %s (%s, %s).\n' "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
-        fi
+        header 'Planned firewall changes' >&3
+        printf 'UFW will block all other incoming traffic. Only the rules below will be allowed (outgoing is allowed):\n' >&3
+        printf '\nAllow rules:\n' >&3
+        for item in "${planned[@]}"; do
+            IFS='|' read -r proto svc_port source comment kind label <<< "$item"
+            if [[ $source == 0.0.0.0/0 || $source == ::/0 ]]; then
+                printf '  • %-4s %-5s from %-18s — %s (%s, unrestricted)\n' \
+                    "${proto^^}" "$svc_port" "any [$source]" "$label" "$kind" >&3
+            else
+                printf '  • %-4s %-5s from %-18s — %s (%s)\n' \
+                    "${proto^^}" "$svc_port" "$source" "$label" "$kind" >&3
+            fi
+        done
+        printf '\nBefore you apply:\n' >&3
+        printf '  • Nothing changes until you confirm below.\n' >&3
+        printf '  • Keep this session open and verify a fresh Warpgate login before running --finalize-ssh.\n' >&3
+        printf '  • Docker-published ports can bypass UFW — review them separately.\n' >&3
+        printf '\nBackup location: %s/ufw-before-setup-*\n' "$state_dir" >&3
+        printf 'Apply these rules, add more firewall rules, or cancel? [y=apply / a=add more / N=cancel]: ' >&3
+        IFS= read -r answer <&3 || fail 'Firewall changes declined.'
+        case ${answer,,} in
+            y|yes) break ;;
+            a|add)
+                more_rules=()
+                read_service_allow_rules more_rules
+                service_rules+=("${more_rules[@]}")
+                ;;
+            *) fail 'Firewall changes declined.' ;;
+        esac
     done
-    printf 'Existing UFW guardrails preserved: active/configured UFW or standalone nftables will be refused.\n' >&3
-    printf 'Docker note: Docker-published ports can bypass UFW; review published ports separately.\n' >&3
-    printf 'Keep this admin session open, verify a fresh Warpgate login, then verify selected services from intended source networks before finalizing.\n' >&3
-    confirm_firewall_plan before-setup || fail 'Firewall changes declined.'
 
     command -v ufw >/dev/null || apt-get install -y ufw
     grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
@@ -1977,13 +1995,25 @@ initialize() {
       return 0
   }
 
+  offer_hardening() {
+      header 'Optional hardening' >&3
+      printf 'Hardening would run these checks and changes (you confirm before anything is modified):\n' >&3
+      printf '  • Run a fresh Lynis audit and check permissions/ownership on server-bootstrap-managed files (FILE-7524):\n' >&3
+      printf '    - %s (root:root 700)\n' "$state_dir" >&3
+      printf '    - %s (root:root 644, if present)\n' "$(netbird_resolved_dropin)" >&3
+      printf '  • Show current vs proposed values and impact before applying any fix.\n' >&3
+      printf '  • Re-run Lynis to confirm cleared findings. Unmapped findings remain advisory.\n' >&3
+      printf '  • Extra SSH allow rules can be added after --finalize-ssh via dist/bootstrap.sh --harden.\n' >&3
+      offer_setup 'Run hardening now?' lynis_remediation
+  }
+
   bootstrap() {
-      local mode=$1 connection=$2 optional_result=0
-      local -a setup_connection
+      local mode=$1 connection=$2 optional_result=0 ssh_port=22
+      local -a setup_connection pending
       if (( EUID != 0 )); then
           case $mode in
               --setup)
-                  run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_setup
+                  run_with_sudo bootstrap "$mode" "$connection" setup_hostname setup_ubuntu_user offer_setup offer_hardening
                   return
                   ;;
               --finalize-ssh)
@@ -2022,6 +2052,17 @@ initialize() {
               if ! offer_setup 'Set up Node Exporter for Testpress monitoring?' node_exporter_setup; then
                   optional_result=1
                   warn 'Node Exporter setup did not complete. Resume later with dist/node-exporter.sh.'
+              fi
+              if [[ -f $state_dir/pending ]]; then
+                  mapfile -t pending < "$state_dir/pending"
+                  ssh_port=${pending[2]:-22}
+              fi
+              header 'Security audit' >&3
+              if ! security_audit text "$ssh_port"; then
+                  warn 'One or more security audit checks reported an error. Review the output above.'
+              fi
+              if ! offer_hardening; then
+                  warn 'Hardening did not complete. Run dist/bootstrap.sh --harden later to retry.'
               fi
               print_warpgate_setup '[4/5] Create the Warpgate SSH target' dist/bootstrap.sh
               return "$optional_result"

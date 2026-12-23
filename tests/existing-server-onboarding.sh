@@ -136,11 +136,11 @@ fi
 [[ ! -s $changes ]]
 
 # Accept plan: SSH + selected services, deduped rules, backup and rules before enabling.
-printf '192.0.2.0/24\n192.0.2.0/24\ninvalid-ip\n\n8080/tcp\n203.0.113.0/24\nany\n53/udp\n192.0.2.15\nany\n\ny\n' > "$work/input"
+printf '192.0.2.0/24\n192.0.2.0/24\ninvalid-ip\n\n8080/tcp\n203.0.113.0/24\nany\n53/udp\n192.0.2.15\nany\n\na\n443/tcp\n198.51.100.0/24\n\n\ny\n' > "$work/input"
 (open_terminal; stage_ssh 192.0.2.15 10.0.0.2 22 'Test') > "$work/tty"
-env grep -Fq 'Enable UFW with default deny incoming' "$work/tty"
-env grep -Fq 'Allow TCP 22 from 46.62.209.94 (Warpgate SSH, permanent)' "$work/tty"
-env grep -Fq 'Unrestricted access is explicitly requested' "$work/tty"
+env grep -Fq 'Only the rules below will be allowed' "$work/tty"
+env grep -Fq 'TCP  22    from 46.62.209.94' "$work/tty"
+env grep -Fq 'unrestricted' "$work/tty"
 diff -u - "$changes" <<'EXPECTED'
 enroll 46.62.209.94 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxlcrk0KFA5BRfjzspFZ4dq8fJ7eB/LUUZu2n/qEJiM
 backup before-setup
@@ -153,6 +153,7 @@ apply allow from 0.0.0.0/0 to any port 8080 proto tcp comment server-bootstrap-s
 apply allow from ::/0 to any port 8080 proto tcp comment server-bootstrap-service
 apply allow from 0.0.0.0/0 to any port 53 proto udp comment server-bootstrap-service
 apply allow from ::/0 to any port 53 proto udp comment server-bootstrap-service
+apply allow from 198.51.100.0/24 to any port 443 proto tcp comment server-bootstrap-service
 apply --force enable
 EXPECTED
 
@@ -185,5 +186,22 @@ if (open_terminal; stage_ssh 192.0.2.15 10.0.0.2 22 'Test') >/dev/null; then
     exit 1
 fi
 [[ ! -s $changes ]]
+
+# Optional hardening lists what it would do before running lynis_remediation.
+remediation_ran=0
+lynis_remediation() { remediation_ran=1; }
+printf 'n\n' > "$work/input"
+output=$(open_terminal; offer_hardening 3>&1)
+printf '%s\n' "$output" | grep -Fq 'FILE-7524'
+printf '%s\n' "$output" | grep -Fq 'Run hardening now? [y/N]'
+(( remediation_ran == 0 ))
+
+printf 'y\n' > "$work/input"
+(open_terminal; offer_hardening 3>/dev/null)
+(( remediation_ran == 0 )) # subshell
+remediation_ran=0
+exec 3>"$work/tty" 7<"$work/input"
+offer_hardening
+(( remediation_ran == 1 ))
 
 printf 'Existing server onboarding checks passed.\n'

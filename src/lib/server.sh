@@ -58,7 +58,9 @@ run_with_sudo() {
                 netbird_ensure_resolved_upstreams set_netbird_resolver_link restore_netbird_resolver \
                 netbird_upstream_dns netbird_default_routes netbird_reverse_zones netbird_dns_is_scoped \
                 enroll_netbird verify_netbird_peer_dns netbird_setup \
-                docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup
+                docker_on_host docker_setup node_exporter_firewall_ready node_exporter_setup \
+                audit_result audit_lynis audit_docker_bench audit_netbird audit_testpress_firewall security_audit \
+                lynis_remediation lynis_scan lynis_report_has_test lynis_managed_file_fix lynis_plan_fixes lynis_apply_fix
         fi
         printf '%s "$@"\n' "$entry"
     } | sudo bash -s -- "$mode" "$connection"
