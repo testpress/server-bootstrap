@@ -91,6 +91,22 @@ backup before-finalize
 --force delete allow from 192.0.2.15 to any port 22 proto tcp
 EXPECTED
 
+(
+    : > "$state_dir/steps.log"
+    : > "$state_dir/changes"
+    check_warpgate_keys() { :; }
+    enroll_warpgate_key() { printf 'enroll\n' >> "$state_dir/changes"; }
+    ufw() { printf 'ufw %s\n' "$*" >> "$state_dir/changes"; return 99; }
+    open_terminal
+    stage_ssh_cloud_firewall 10.0.0.2 2222
+    if (SUDO_USER=ubuntu finalize_ssh "$warpgate_source 50100 10.0.0.2 22") 2>/dev/null; then exit 1; fi
+    [[ -f $state_dir/pending ]]
+    output=$(SUDO_USER=ubuntu finalize_ssh "$warpgate_source 50100 10.0.0.2 2222")
+    grep -Fq 'Warpgate SSH verification complete.' <<< "$output"
+    grep -Fxq cloud "$state_dir/completed"
+    [[ ! -f $state_dir/pending && $(cat "$state_dir/changes") == enroll ]]
+)
+
 format=prometheus
 lynis() { return "$scan_status"; }
 scan_status=78
