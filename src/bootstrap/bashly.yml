@@ -5,7 +5,8 @@ flags:
   - long: --setup
     help: >-
       Interactive onboarding: preserves existing users/passwords/SSH keys; asks whether to create ubuntu (default no);
-      lists TCP/UDP listeners and Docker-published ports; prompts for allowed service sources and confirms the full UFW plan (default no).
+      asks whether to configure UFW (default yes) or use a cloud firewall. If using UFW, lists listeners and
+      Docker-published ports, prompts for service sources, and confirms the firewall plan (default no).
   - long: --audit
     help: Run the server security audit.
   - long: --harden
@@ -13,7 +14,7 @@ flags:
   - long: --status
     help: Show recorded bootstrap steps.
   - long: --finalize-ssh
-    help: Remove temporary SSH access from a Warpgate session.
+    help: Verify Warpgate SSH access and remove any bootstrap-managed temporary UFW rule.
 
 args:
   - name: ssh_connection

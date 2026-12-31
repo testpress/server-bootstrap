@@ -43,7 +43,10 @@ print_warpgate_setup() {
         target_ip=$(awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}' <<< "$route")
     fi
 
-    success 'Warpgate key installed for ubuntu. UFW is active.'
+    success 'Warpgate key installed for ubuntu.'
+    if [[ ${pending[4]:-} == cloud ]]; then
+        info "Allow inbound TCP ${pending[2]} from ${pending[0]} in your cloud firewall before testing Warpgate."
+    fi
     header "${1:-Create the Warpgate SSH target}"
     inline_bold '1. Open Warpgate Admin'
     printf '\n   '
@@ -87,7 +90,9 @@ print_warpgate_setup() {
     paint '1;32' "  ssh -p 2222 \"<your-email>:$(hostnamectl --static)@access.testpress.in\""
     printf '\n\nThen run this on the target:\n\n'
     paint '1;32' "  curl -fsSL https://raw.githubusercontent.com/testpress/server-bootstrap/main/${2:-dist/warpgate.sh} | bash -s -- --finalize-ssh"
-    if [[ -n ${pending[1]:-} ]]; then
+    if [[ ${pending[4]:-} == cloud ]]; then
+        printf '\n\nAfter verifying Warpgate access, remove any temporary setup SSH rule in your cloud firewall.\n'
+    elif [[ -n ${pending[1]:-} ]]; then
         printf '\n\nSetup is saved. The temporary SSH rule remains in place until you approve removal.\n'
     else
         printf '\n\nSetup is saved. Existing firewall rules were preserved.\n'
@@ -95,7 +100,7 @@ print_warpgate_setup() {
 }
 
 read_setup_connection() {
-    local connection=$1 client client_port target port extra
+    local connection=$1 configure_ufw=${3:-1} client client_port target port extra
     local -n settings=$2
     IFS=$' \t' read -r client client_port target port extra <<< "$connection"
     if [[ -n $connection ]]; then
@@ -108,9 +113,11 @@ read_setup_connection() {
         IFS= read -r port <&3 || fail 'Could not read SSH port.'
         port=${port:-22}
         valid_port "$port" || fail 'Invalid SSH port.'
-        printf 'Temporary setup IPv4 address (Enter for none): ' >&3
-        IFS= read -r client <&3 || fail 'Could not read setup source.'
-        [[ -z $client ]] || valid_ipv4 "$client" || fail 'Invalid setup IPv4 address.'
+        if (( configure_ufw )); then
+            printf 'Temporary setup IPv4 address (Enter for none): ' >&3
+            IFS= read -r client <&3 || fail 'Could not read setup source.'
+            [[ -z $client ]] || valid_ipv4 "$client" || fail 'Invalid setup IPv4 address.'
+        fi
     fi
     settings=("$client" "$target" "$port")
 }
@@ -144,13 +151,27 @@ show_existing_ufw_summary() {
     fi
 }
 
+check_warpgate_keys() {
+    printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
+    [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
+}
+
+stage_ssh_cloud_firewall() {
+    local target=$1 port=$2
+    header '[3/5] Warpgate and cloud firewall' >&3
+    check_warpgate_keys
+    enroll_warpgate_key "$warpgate_source" "$warpgate_key"
+    record_step warpgate-key-enrolled
+    record_step cloud-firewall-selected
+    printf '%s\n' "$warpgate_source" "" "$port" "$target" cloud > "$state_dir/pending"
+}
+
 stage_ssh_existing_ufw() {
     local target=$1 port=$2
     local status rules answer need_rule=0 has_broad_ssh=0
     header "${3:-Warpgate and existing firewall}" >&3
 
-    printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
-    [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
+    check_warpgate_keys
     require_ufw_ownership
     grep -Fxq 'IPV6=yes' /etc/default/ufw || fail 'Enable IPv6 handling in UFW before bootstrapping.'
 
@@ -219,8 +240,7 @@ stage_ssh() {
     local -a sources service_rules=() planned=() more_rules=()
     header "${4:-Warpgate and firewall}" >&3
 
-    printf '%s\n' "$warpgate_key" | ssh-keygen -lf /dev/stdin >/dev/null || fail 'Invalid Warpgate public key.'
-    [[ -r /etc/ssh/ssh_host_ed25519_key.pub ]] || fail 'The target SSH host key is missing.'
+    check_warpgate_keys
     require_pristine_ufw
     show_listener_inventory
 
@@ -330,15 +350,18 @@ stage_ssh() {
 
 finalize_ssh() {
     local connection=$1 client client_port target target_port
-    local setup_source port answer step rules rule_number
+    local setup_source port answer step rules rule_number firewall_step=ufw-staged
     local -a pending
-    for step in warpgate-key-enrolled ufw-staged; do
+    [[ -f $state_dir/pending ]] || fail 'No pending SSH setup. Run Warpgate setup on this server first.'
+    mapfile -t pending < "$state_dir/pending"
+    if [[ ${pending[4]:-} == cloud ]]; then
+        firewall_step=cloud-firewall-selected
+    fi
+    for step in warpgate-key-enrolled "$firewall_step"; do
         if [[ ! -f $state_dir/steps.log ]] || ! grep -Fxq -- "$step" "$state_dir/steps.log"; then
             fail "Setup is incomplete (missing $step). Complete Warpgate setup on this server before finalizing."
         fi
     done
-    [[ -f $state_dir/pending ]] || fail 'No pending SSH setup. Run Warpgate setup on this server first.'
-    mapfile -t pending < "$state_dir/pending"
     setup_source=${pending[1]}
     port=${pending[2]}
     read -r client client_port target target_port <<< "$connection"
@@ -348,7 +371,9 @@ finalize_ssh() {
     header "${2:-Finalize SSH access}"
     printf 'Verified SSH source: %s (target port %s).\n' "$client" "$port"
     printf 'Keep your original admin session open.\n\n'
-    if [[ -n $setup_source ]]; then
+    if [[ ${pending[4]:-} == cloud ]]; then
+        info 'Remove any temporary setup SSH rule in your cloud firewall.'
+    elif [[ -n $setup_source ]]; then
         # Older releases scheduled this rollback. Do not race a pending rule restore.
         if systemctl is-active --quiet server-bootstrap-ssh-rollback.timer server-bootstrap-ssh-rollback.service; then
             fail 'Wait for the SSH rollback from the older bootstrap run to finish before retrying.'
@@ -382,6 +407,10 @@ finalize_ssh() {
     fi
     mv -- "$state_dir/pending" "$state_dir/completed"
     record_step ssh-finalized
+    if [[ ${pending[4]:-} == cloud ]]; then
+        success 'Warpgate SSH verification complete.'
+        return
+    fi
     success 'SSH firewall finalization complete.'
     header 'Final firewall rules'
     LC_ALL=C ufw status verbose 2>/dev/null | awk '/^Default:/ { print; print ""; exit }' || true

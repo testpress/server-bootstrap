@@ -181,9 +181,18 @@ bootstrap() {
             fi
             open_terminal
             if [[ ! -f $state_dir/pending ]]; then
-                local keep_existing_ufw=0 answer
-                read_setup_connection "$connection" setup_connection
-                if ! ufw_is_pristine; then
+                local configure_ufw=1 keep_existing_ufw=0 answer
+                while :; do
+                    printf '\nConfigure UFW on this server? Choose no to manage access in your cloud firewall. [Y/n] ' >&3
+                    IFS= read -r answer <&3 || fail 'Could not read firewall choice.'
+                    case ${answer,,} in
+                        ''|y|yes) break ;;
+                        n|no) configure_ufw=0; break ;;
+                        *) printf 'Enter yes or no.\n' >&3 ;;
+                    esac
+                done
+                read_setup_connection "$connection" setup_connection "$configure_ufw"
+                if (( configure_ufw )) && ! ufw_is_pristine; then
                     header 'Existing UFW policy detected' >&3
                     show_existing_ufw_summary
                     printf '\nKeep existing UFW rules and only add Warpgate SSH (and optional Node Exporter)? [y/N] ' >&3
@@ -197,7 +206,9 @@ bootstrap() {
                 setup_hostname
                 record_step hostname-configured
                 record_step ubuntu-sudo-ready
-                if (( keep_existing_ufw )); then
+                if (( ! configure_ufw )); then
+                    stage_ssh_cloud_firewall "${setup_connection[1]}" "${setup_connection[2]}"
+                elif (( keep_existing_ufw )); then
                     stage_ssh_existing_ufw "${setup_connection[1]}" "${setup_connection[2]}" '[3/5] Warpgate and existing firewall'
                 else
                     stage_ssh "${setup_connection[@]}" '[3/5] Warpgate and firewall'
@@ -207,13 +218,13 @@ bootstrap() {
                 optional_result=1
                 warn 'NetBird setup did not complete. Resume later with dist/netbird.sh.'
             fi
-            if ! offer_setup 'Set up Node Exporter for Testpress monitoring?' node_exporter_setup; then
+            mapfile -t pending < "$state_dir/pending"
+            ssh_port=${pending[2]:-22}
+            if [[ ${pending[4]:-} == cloud ]]; then
+                info 'Skipping Node Exporter setup, which requires UFW to restrict TCP 9100 to 65.21.236.56.'
+            elif ! offer_setup 'Set up Node Exporter for Testpress monitoring?' node_exporter_setup; then
                 optional_result=1
                 warn 'Node Exporter setup did not complete. Resume later with dist/node-exporter.sh.'
-            fi
-            if [[ -f $state_dir/pending ]]; then
-                mapfile -t pending < "$state_dir/pending"
-                ssh_port=${pending[2]:-22}
             fi
             if ! security_audit text "$ssh_port" 0; then
                 warn 'One or more security audit checks reported an error. Review the output above.'
